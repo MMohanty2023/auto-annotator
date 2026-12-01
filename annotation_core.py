@@ -492,6 +492,60 @@ def _find_reference_homography(reference_gray, target_gray):
     )
 
 
+SHAPE_SEARCH_MAX_SIDE = 800
+
+
+def _shape_search(reference_gray, target_gray, region):
+    """Find the reference region at ANY size and in either polarity.
+
+    Uses only the pixels inside the reference box (no surrounding context), so a
+    small logo on a bottle label can be found as a large logo on a poster, and a
+    dark-on-light logo as light-on-dark. It localises well, but its score cannot
+    reliably prove the logo is present (a round logo also matches round
+    highlights), so its results are always previews for a human to accept.
+    Returns (box, score, scale) in target coordinates, or (None, 0.0, None).
+    """
+    x1, y1 = int(round(region["x1"])), int(round(region["y1"]))
+    x2, y2 = int(round(region["x2"])), int(round(region["y2"]))
+    template = reference_gray[max(0, y1):y2, max(0, x1):x2]
+    if template.shape[0] < 6 or template.shape[1] < 6 or float(template.std()) < 4.0:
+        return None, 0.0, None
+    shrink = min(1.0, SHAPE_SEARCH_MAX_SIDE / float(max(target_gray.shape[:2])))
+    target = (cv2.resize(target_gray, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+              if shrink < 1.0 else target_gray)
+    target_height, target_width = target.shape[:2]
+    best_score, best = -1.0, None
+    for candidate in (template, 255 - template):
+        for scale in np.geomspace(0.4, 14.0, 40):
+            width = int(round(candidate.shape[1] * scale))
+            height = int(round(candidate.shape[0] * scale))
+            if width < 8 or height < 8 or width > target_width or height > target_height:
+                continue
+            resized = cv2.resize(candidate, (width, height), interpolation=cv2.INTER_LINEAR)
+            result = cv2.matchTemplate(target, resized, cv2.TM_CCOEFF_NORMED)
+            _, score, _, location = cv2.minMaxLoc(result)
+            if score > best_score:
+                best_score, best = float(score), (location, width, height, scale)
+    if best is None:
+        return None, 0.0, None
+    (left, top), width, height, scale = best
+    box = {
+        "class": region.get("class", "0"),
+        "x1": left / shrink, "y1": top / shrink,
+        "x2": (left + width) / shrink, "y2": (top + height) / shrink,
+    }
+    return box, max(0.0, best_score), scale / shrink
+
+
+def _box_iou(a, b):
+    ix = max(0.0, min(a["x2"], b["x2"]) - max(a["x1"], b["x1"]))
+    iy = max(0.0, min(a["y2"], b["y2"]) - max(a["y1"], b["y1"]))
+    inter = ix * iy
+    area = lambda box: max(0.0, box["x2"] - box["x1"]) * max(0.0, box["y2"] - box["y1"])
+    union = area(a) + area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
 def _union_box(annotations):
     return {
         "class": annotations[0].get("class", "0"),
@@ -543,6 +597,20 @@ def transfer_annotations_by_visual_alignment(reference_image, target_image, anno
     region = _union_box(annotations)
     match, match_score, scale = _match_reference_region(
         reference_gray, target_gray, region, scale_range)
+    # A context match is trusted only when the independent any-size search
+    # agrees on the location (on Barefoot bottles, context matches scoring
+    # 0.71-0.73 sat next to the logo). Otherwise the any-size search result is
+    # offered as a preview.
+    method = "fallback multi-scale match"
+    shape, shape_score, shape_scale = _shape_search(reference_gray, target_gray, region)
+    confirmed = (match is not None and shape is not None
+                 and match_score >= FALLBACK_MATCH_AUTO_SAVE_SCORE
+                 and _box_iou(match, shape) >= 0.5)
+    if confirmed:
+        method = "fallback multi-scale match confirmed by shape search"
+    elif shape is not None:
+        match, match_score, scale = shape, shape_score, shape_scale
+        method = "shape search (any size/colour)"
     if match is None:
         return [], 0.0, f"no plausible match ({reason})"
     boxes = []
@@ -560,10 +628,8 @@ def transfer_annotations_by_visual_alignment(reference_image, target_image, anno
         if not _box_is_plausible(box["x1"], box["y1"], box["x2"], box["y2"],
                                  target_width, target_height):
             return [], 0.0, f"matched region gives an implausible box ({reason})"
-        boxes.append(tighten_annotation_box(target, box) if len(annotations) == 1 else box)
-    return boxes, match_score, (
-        f"fallback multi-scale match after {reason}; score {match_score:.0%}"
-    )
+        boxes.append(box)
+    return boxes, match_score, f"{method} after {reason}; score {match_score:.0%}"
 
 
 def read_class_names(source):
@@ -802,6 +868,8 @@ class AnnotationBatchWorker(QThread):
                         threshold = self.confidence_threshold
                         if self.use_reference_transfer and inference_reason.startswith("fallback"):
                             threshold = max(threshold, FALLBACK_MATCH_AUTO_SAVE_SCORE)
+                        if self.use_reference_transfer and inference_reason.startswith("shape search"):
+                            threshold = float("inf")  # location only; a human must accept it
                         if confidence < threshold:
                             counts["low_confidence"] += 1
                             previews[_path_key(path)] = selected_annotations
@@ -811,8 +879,7 @@ class AnnotationBatchWorker(QThread):
                                     f"{inference_reason}; weak match, earlier auto label kept")
                             elif self.use_reference_transfer:
                                 row["reason_for_skipping"] = (
-                                    f"{inference_reason}; below experimental "
-                                    "auto-save score, preview only"
+                                    f"{inference_reason}; preview only - review and accept"
                                 )
                             else:
                                 row["reason_for_skipping"] = (
@@ -2773,7 +2840,8 @@ class AnnotationTool(QMainWindow):
             f"Processing time: {result['processing_seconds']:.1f} seconds\n\n"
             f"CSV report: {result['report_path']}\n\n"
             "Green boxes were saved. Dashed orange boxes are weak matches that are "
-            "NOT saved yet: double-click the image, fix the box and press S to keep it.\n"
+            "NOT saved yet. Select the ones that are correct and click "
+            "'✔ Accept Previews', or double-click an image, fix the box and press S.\n"
             "Review generated boxes before using these labels for training."
         )
         self.status_bar.showMessage(

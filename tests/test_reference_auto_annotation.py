@@ -136,5 +136,31 @@ class ReferenceAutoAnnotationTests(unittest.TestCase):
         self.assertAlmostEqual(boxes[0]["y2"], 128.0, delta=10.0)
 
 
+class ShapeSearchTests(unittest.TestCase):
+    def test_small_dark_logo_is_found_large_and_inverted_as_preview(self):
+        # Reference: small dark "foot" on a light bottle label.
+        reference = np.full((200, 80, 3), 230, dtype=np.uint8)
+        cv2.ellipse(reference, (40, 150), (8, 14), 0, 0, 360, (60, 40, 30), -1)
+        cv2.circle(reference, (48, 132), 4, (60, 40, 30), -1)
+        # Target: same shape, 6x larger, light on a dark board.
+        target = np.full((400, 300, 3), (120, 30, 20), dtype=np.uint8)
+        cv2.ellipse(target, (150, 250), (48, 84), 0, 0, 360, (220, 220, 220), -1)
+        cv2.circle(target, (198, 142), 24, (220, 220, 220), -1)
+        box = {"class": "0", "x1": 28, "y1": 124, "x2": 56, "y2": 168}
+        with tempfile.TemporaryDirectory() as directory:
+            reference_path = Path(directory) / "reference.png"
+            target_path = Path(directory) / "target.png"
+            cv2.imwrite(str(reference_path), reference)
+            cv2.imwrite(str(target_path), target)
+            boxes, score, reason = transfer_annotations_by_visual_alignment(
+                reference_path, target_path, [box])
+        self.assertTrue(reason.startswith("shape search"), reason)   # always a preview
+        self.assertEqual(len(boxes), 1)
+        found = boxes[0]
+        self.assertAlmostEqual((found["x1"] + found["x2"]) / 2, 156, delta=25)
+        self.assertAlmostEqual((found["y1"] + found["y2"]) / 2, 210, delta=40)
+        self.assertGreater(found["x2"] - found["x1"], 100)            # found at large scale
+
+
 if __name__ == "__main__":
     unittest.main()
