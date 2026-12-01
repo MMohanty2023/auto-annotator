@@ -188,6 +188,56 @@ def _label_sha256(path):
     return hashlib.sha256(data).hexdigest()
 
 
+def unedited_auto_entries(brand_folder, report_directory):
+    """{label path key: (manifest path, entry)} for auto labels never edited since."""
+    folder = Path(brand_folder).resolve()
+    latest = {}
+    for manifest_path in sorted(Path(report_directory).glob("*.undo.json")):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if Path(manifest.get("brand_folder", "")).resolve() != folder:
+            continue
+        for entry in manifest.get("generated", []):
+            latest[_path_key(entry["label_path"])] = (manifest_path, entry)
+    result = {}
+    for key, (manifest_path, entry) in latest.items():
+        try:
+            if Path(entry["label_path"]).is_file() and \
+                    _label_sha256(entry["label_path"]) == entry["sha256"]:
+                result[key] = (manifest_path, entry)
+        except OSError:
+            pass
+    return result
+
+
+def labels_needing_review(brand_folder, report_directory):
+    """Weak auto boxes that were saved by 'Annotate ALL' and not yet checked."""
+    return {key for key, (_, entry) in unedited_auto_entries(brand_folder, report_directory).items()
+            if entry.get("needs_review")}
+
+
+def mark_labels_reviewed(label_paths, report_directory):
+    """Clear the needs_review flag for these labels in their undo manifests."""
+    wanted = {_path_key(path) for path in label_paths}
+    changed = 0
+    for manifest_path in Path(report_directory).glob("*.undo.json"):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        dirty = False
+        for entry in manifest.get("generated", []):
+            if entry.get("needs_review") and _path_key(entry["label_path"]) in wanted:
+                entry["needs_review"] = False
+                dirty = True
+                changed += 1
+        if dirty:
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return changed
+
+
 def find_unedited_auto_labels(brand_folder, report_directory):
     """Label files created by earlier Annotate-for-All runs and never edited since.
 
@@ -738,7 +788,7 @@ class AnnotationBatchWorker(QThread):
     def __init__(self, brand_folder, reference_path, image_paths, weights_path,
                  confidence_threshold, mode, report_path, parent=None,
                  reference_annotations=None, use_reference_transfer=False,
-                 replaceable_labels=None):
+                 replaceable_labels=None, save_weak=False):
         super().__init__(parent)
         self.brand_folder = str(brand_folder)
         self.reference_path = str(reference_path)
@@ -753,6 +803,8 @@ class AnnotationBatchWorker(QThread):
         self.use_reference_transfer = use_reference_transfer
         # Path keys of earlier auto-generated, unedited labels the user agreed to replace.
         self.replaceable_labels = set(replaceable_labels or ())
+        # "Annotate ALL": also save weak matches, flagged as needing review.
+        self.save_weak = save_weak
         self._session = None
 
 
@@ -793,7 +845,7 @@ class AnnotationBatchWorker(QThread):
             }]
             previews = {}
             counts = {
-                "success": 0, "skipped_existing": 0, "low_confidence": 0,
+                "success": 0, "skipped_existing": 0, "low_confidence": 0, "needs_review": 0,
                 "missing": 0, "failed": 0,
             }
 
@@ -881,7 +933,8 @@ class AnnotationBatchWorker(QThread):
                             threshold = max(threshold, FALLBACK_MATCH_AUTO_SAVE_SCORE)
                         if self.use_reference_transfer and inference_reason.startswith("shape search"):
                             threshold = float("inf")  # location only; a human must accept it
-                        if confidence < threshold:
+                        weak = confidence < threshold
+                        if weak and not self.save_weak:
                             counts["low_confidence"] += 1
                             previews[_path_key(path)] = selected_annotations
                             row["annotation_status"] = "low_confidence"
@@ -929,8 +982,12 @@ class AnnotationBatchWorker(QThread):
                                         pass
                                 raise
                             else:
-                                counts["success"] += 1
-                                row["annotation_status"] = "success"
+                                if weak:
+                                    counts["needs_review"] += 1
+                                    row["annotation_status"] = "saved_needs_review"
+                                else:
+                                    counts["success"] += 1
+                                    row["annotation_status"] = "success"
                                 if self.use_reference_transfer:
                                     row["reason_for_skipping"] = (
                                         f"{inference_reason}; experimental box "
@@ -942,6 +999,8 @@ class AnnotationBatchWorker(QThread):
                                         label_text.encode("utf-8")
                                     ).hexdigest(),
                                     "backup": backup,
+                                    "needs_review": bool(weak),
+                                    "confidence": round(float(confidence), 4),
                                 })
                 except Exception as error:
                     counts["failed"] += 1
@@ -1829,6 +1888,8 @@ class AnnotationWidget(QWidget):
             return False
         self.is_dirty = False
         self.is_preview = False
+        if changed:
+            self.needs_review = False
         owner = self.window()
         if hasattr(owner, "review_previews"):
             owner.review_previews.pop(_path_key(self.image_path), None)
@@ -1872,7 +1933,10 @@ class AnnotationWidget(QWidget):
             y1 = ann['y1'] * scale_y + offset_y
             x2 = ann['x2'] * scale_x + offset_x
             y2 = ann['y2'] * scale_y + offset_y
-            if getattr(self, "is_preview", False):
+            if getattr(self, "needs_review", False):
+                # Weak match saved by "Annotate ALL": please check.
+                painter.setPen(QPen(QColor(234, 179, 8), 3))
+            elif getattr(self, "is_preview", False):
                 # Unsaved weak match from Annotate for All: review before saving.
                 painter.setPen(QPen(QColor(249, 115, 22), 2, Qt.DashLine))
             else:
@@ -1997,6 +2061,7 @@ class ImagePreviewDialog(QDialog):
         self.annotations = [ann.copy() for ann in self.parent_widget.annotations]
         # Weak Annotate-for-All matches arrive as unsaved previews.
         self.is_preview = bool(getattr(self.parent_widget, "is_preview", False))
+        self.needs_review = bool(getattr(self.parent_widget, "needs_review", False))
         self.loaded_annotations = [ann.copy() for ann in self.annotations]
         
         self.selected_idx = -1
@@ -2083,6 +2148,8 @@ class ImagePreviewDialog(QDialog):
             else:
                 if self.mode == "CROP":
                     painter.setPen(QPen(QColor(255, 165, 0), 2))
+                elif self.needs_review:
+                    painter.setPen(QPen(QColor(234, 179, 8), 3))
                 elif self.is_preview:
                     painter.setPen(QPen(QColor(249, 115, 22), 3, Qt.DashLine))
                 else:
@@ -2502,10 +2569,10 @@ class AnnotationTool(QMainWindow):
         self.deselect_all_btn.clicked.connect(self.deselect_all_images)
         row2.addWidget(self.deselect_all_btn)
 
-        self.accept_previews_btn = QPushButton("✔ Accept Previews")
+        self.accept_previews_btn = QPushButton("✔ Accept Selected")
         self.accept_previews_btn.setToolTip(
-            "Save the dashed orange (weak-match) boxes on the SELECTED images "
-            "after you have checked that they are correct")
+            "On the SELECTED images: save dashed orange boxes and confirm yellow "
+            "(needs review) boxes, after you have checked that they are correct")
         self.accept_previews_btn.clicked.connect(self.accept_selected_previews)
         row2.addWidget(self.accept_previews_btn)
         
@@ -2714,6 +2781,8 @@ class AnnotationTool(QMainWindow):
         if viewport_width < 100: viewport_width = self.width() - 40
         widget_size = max(100, (viewport_width - total_spacing - 25) // cols)
         
+        review_keys = labels_needing_review(
+            self.image_dir, Path(__file__).resolve().parent / "validation_reports")
         for i, img_path in enumerate(page_images):
             if self.loading_session_id != current_session: return
             widget = AnnotationWidget(img_path, target_size=widget_size, parent=self)
@@ -2723,6 +2792,8 @@ class AnnotationTool(QMainWindow):
                     for annotation in self.review_previews.get(_path_key(img_path), [])
                 ]
                 widget.is_preview = bool(widget.annotations)
+            else:
+                widget.needs_review = _path_key(os.path.splitext(img_path)[0] + ".txt") in review_keys
             widget.annotationChanged.connect(self.on_widget_selected)
             self.annotation_widgets.append(widget)
             
@@ -2831,25 +2902,31 @@ class AnnotationTool(QMainWindow):
 
 
     def accept_selected_previews(self):
-        """Save checked weak-match previews on the selected images (human approval)."""
+        """Human approval: save orange previews and clear yellow review marks."""
         selected = [w for w in self.annotation_widgets if w.selected]
         previews = [w for w in selected if getattr(w, "is_preview", False) and w.annotations]
-        if not previews:
+        reviews = [w for w in selected if getattr(w, "needs_review", False)]
+        if not previews and not reviews:
             QMessageBox.information(
-                self, "Accept Previews",
-                "Select one or more images whose dashed orange boxes are correct, "
-                "then click Accept Previews.")
+                self, "Accept Selected",
+                "Select images whose dashed orange (unsaved) or yellow (needs review) "
+                "boxes are correct, then click Accept Selected.")
             return
         saved = 0
         for widget in previews:
             widget.is_dirty = True
             if widget.save_annotations():
                 saved += 1
+        marked = mark_labels_reviewed(
+            [os.path.splitext(w.image_path)[0] + ".txt" for w in reviews],
+            Path(__file__).resolve().parent / "validation_reports")
+        for widget in previews + reviews:
+            widget.needs_review = False
             widget.selected = False
             widget.update()
         self.status_bar.showMessage(
-            f"Accepted {saved} preview(s) as labels "
-            f"({len(selected) - len(previews)} selected image(s) had no preview).")
+            f"Accepted {saved} preview(s) and confirmed {marked} yellow box(es) "
+            f"({len(selected) - len(previews) - len(reviews)} selected image(s) needed nothing).")
 
     def delete_selected_labels(self):
         selected_widgets = [w for w in self.annotation_widgets if w.selected]
@@ -3057,19 +3134,17 @@ class AnnotationTool(QMainWindow):
             f"{int(time.time() * 1000) % 1000:03d}.csv"
         ))
 
-        reply = QMessageBox.question(
-            self, "Start Annotate for All?",
+        scope = self._ask_annotate_scope(
             f"Copy the {mode} box from {chosen} to {len(unlabeled)} unlabeled image(s)"
             + (f" and replace {len(replace_keys)} earlier auto box(es)" if replace_keys else "")
             + f" in '{Path(self.image_dir).name}'?\n\n"
-            f"• Matches scoring ≥ {EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE:.2f} are saved.\n"
-            "• Weaker matches are shown as previews only (not saved).\n"
-            f"• {len(targets) - len(unlabeled) - len(replace_keys)} image(s) with "
-            "other existing labels are skipped.\n"
-            "• 'Undo Last Auto Annotation' removes everything this run creates.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
+            "• Annotate ALL: every image gets a box. Confident matches are green; "
+            "weak matches are saved too and marked YELLOW for you to check.\n"
+            "• Only confident: weak matches stay as orange previews (not saved).\n\n"
+            f"{len(targets) - len(unlabeled) - len(replace_keys)} image(s) with other "
+            "existing labels are skipped. '↩ Undo Auto' removes everything this run creates."
         )
-        if reply != QMessageBox.Yes:
+        if scope is None:
             self._annotate_for_all_cancelled("cancelled")
             return
 
@@ -3081,12 +3156,27 @@ class AnnotationTool(QMainWindow):
             reference_annotations=reference_annotations,
             use_reference_transfer=True,
             replaceable_labels=replace_keys,
+            save_weak=(scope == "all"),
         )
         self.batch_worker.progress.connect(self._on_annotation_progress)
         self.batch_worker.completed.connect(self._on_annotation_batch_completed)
         self.batch_worker.failed.connect(self._on_annotation_batch_failed)
         self.batch_worker.start()
 
+
+    def _ask_annotate_scope(self, text):
+        """Return 'all', 'confident' or None (cancel)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Start Annotate for All?")
+        box.setText(text)
+        all_button = box.addButton("Annotate ALL (weak = yellow)", QMessageBox.AcceptRole)
+        confident_button = box.addButton("Only confident", QMessageBox.AcceptRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(all_button)
+        box.exec_()
+        clicked = box.clickedButton()
+        return "all" if clicked is all_button else "confident" if clicked is confident_button else None
 
     def _on_annotation_progress(self, current, total, filename):
         self.status_bar.showMessage(
@@ -3119,18 +3209,20 @@ class AnnotationTool(QMainWindow):
             f"Total images (including reference): {result['total_images']}\n"
             f"Successfully annotated: {counts['success']}\n"
             f"Skipped (existing labels): {counts['skipped_existing']}\n"
+            f"Saved but needs review (yellow): {counts.get('needs_review', 0)}\n"
             f"Weak alignment (preview only): {counts['low_confidence']}\n"
             f"Missing detections: {counts['missing']}\n"
             f"Failed images: {counts['failed']}\n"
             f"Processing time: {result['processing_seconds']:.1f} seconds\n\n"
             f"CSV report: {result['report_path']}\n\n"
-            "Green boxes were saved. Dashed orange boxes are weak matches that are "
-            "NOT saved yet. Select the ones that are correct and click "
-            "'✔ Accept Previews', or double-click an image, fix the box and press S.\n"
+            "Green boxes: confident and saved. Yellow boxes: saved, but please check "
+            "them. Dashed orange: not saved yet. Select correct yellow/orange images and "
+            "click '✔ Accept Selected', or double-click an image, fix the box and press S.\n"
             "Review generated boxes before using these labels for training."
         )
         self.status_bar.showMessage(
             f"Annotate for All complete | {counts['success']} saved, "
+            f"{counts.get('needs_review', 0)} saved for review (yellow), "
             f"{counts['low_confidence']} for review, {counts['missing']} missing, "
             f"{counts['failed']} failed"
         )
