@@ -17,6 +17,7 @@ from annotation_core import (
     read_class_names,
 )
 from beviq.core import safety
+from beviq.core.image_io import read_image
 from beviq.core import settings as beviq_settings
 
 # PyQt5 UI Framework
@@ -224,17 +225,28 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
             QMessageBox.critical(self, "Error", "Confidence must be a number between 0.05 and 0.99.")
             return
 
+        # The output folder may live inside the input folder (e.g. a crops folder).
+        # It is not a brand: skip it and keep it out of the class-ID numbering.
+        dest_raw = self.dest_entry.text().strip()
+        excluded = os.path.normcase(str(Path(dest_raw).resolve())) if dest_raw else None
+
+        def is_brand(folder):
+            return (folder.is_dir() and not folder.name.startswith((".", "_"))
+                    and os.path.normcase(str(folder.resolve())) != excluded)
+
         root_classes_path = src / "classes.txt"
         if root_classes_path.exists():
             class_map = read_class_names(root_classes_path)
         else:
             class_map = read_class_names(sorted(
-                folder.name for folder in src.iterdir() if folder.is_dir()
+                folder.name for folder in src.iterdir() if is_brand(folder)
             ))
             self.log("⚠️ Root classes.txt not found; using sorted brand-folder order for class IDs.")
 
         image_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
-        brand_dirs = sorted(folder for folder in src.iterdir() if folder.is_dir())
+        brand_dirs = sorted(folder for folder in src.iterdir() if is_brand(folder))
+        if excluded and any(os.path.normcase(str(f.resolve())) == excluded for f in src.iterdir()):
+            self.log(f"⚠️ Output folder '{Path(dest_raw).name}' is inside the input folder; skipped.")
         if not brand_dirs:
             QMessageBox.warning(self, "No Brand Folders", "The input folder has no brand subfolders.")
             return
@@ -285,7 +297,7 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
                         report_rows.append(row)
                         continue
                     try:
-                        image = cv2.imread(str(image_path))
+                        image = read_image(image_path)
                         if image is None:
                             counters["unreadable"] += 1
                             row["status"] = "unreadable"
@@ -612,7 +624,7 @@ class AnnotationTool(QMainWindow):
         for widget in self.annotation_widgets: widget.deleteLater()
         self.annotation_widgets.clear()
 
-        extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff')
+        extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp')
         files = sorted(os.listdir(self.image_dir))
         self.image_paths = [os.path.join(self.image_dir, f) for f in files if f.lower().endswith(extensions)]
         self.load_page()

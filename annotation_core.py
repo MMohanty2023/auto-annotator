@@ -150,6 +150,9 @@ def _default_crop_model():
     configured = beviq_settings.crop_model_path()
     if configured.is_file():
         return configured
+    bundled = Path(__file__).resolve().parent / "models" / "yolo11n.pt"
+    if bundled.is_file():
+        return bundled
     try:
         cfg = json.loads((Path(__file__).resolve().parent / "brand_accuracy_tool" / "config"
                           / "user_config.json").read_text(encoding="utf-8"))
@@ -1292,6 +1295,14 @@ class SafeDatasetToolsMixin:
             QMessageBox.critical(self, "Cropping", f"Could not load the model:\n{error}")
             return
         names = model.names if isinstance(model.names, dict) else dict(enumerate(model.names))
+        # A general-purpose (COCO) model also detects people, cars, etc.
+        # Keep only beverage containers so the crops are products.
+        lowered = {cid: str(name).lower() for cid, name in names.items()}
+        keep_ids = None
+        if "person" in lowered.values() and "bottle" in lowered.values():
+            keep_ids = {cid for cid, name in lowered.items()
+                        if name in {"bottle", "wine glass", "cup"}}
+            self.log("   General model detected: cropping only bottle / cup / wine glass.")
         self.log(f"   Model classes: {len(names)} "
                  f"({', '.join(str(n) for n in list(names.values())[:5])}{' …' if len(names) > 5 else ''})")
         total_crops = skipped_existing = unreadable = 0
@@ -1315,6 +1326,8 @@ class SafeDatasetToolsMixin:
                 if result.boxes is None:
                     continue
                 for i, box in enumerate(result.boxes):
+                    if keep_ids is not None and int(box.cls[0].item()) not in keep_ids:
+                        continue
                     x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                     x1, y1 = max(0, x1), max(0, y1)
                     x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
@@ -1324,14 +1337,13 @@ class SafeDatasetToolsMixin:
                     class_name = re.sub(r'[<>:"/\\|?*]+', "_", str(names.get(int(box.cls[0].item()), "obj")))
                     target = dest_brand_dir / f"{img_path.stem}crop{class_name}_{i}.png"
                     if target.exists():
-                        skipped_existing += 1   # never overwrite earlier crops
-                        continue
+                        skipped_existing += 1   # crops are generated output: refresh them
                     write_image(target, cropped)
                     brand_crops += 1
             total_crops += brand_crops
             self.log(f"📂 {brand_dir.name}: {len(image_paths)} image(s) → {brand_crops} crop(s)")
         self.log(f"✅ Cropping finished: {total_crops} crop(s) saved to {output_root} "
-                 f"({skipped_existing} already existed, {unreadable} unreadable). "
+                 f"({skipped_existing} replaced earlier crops, {unreadable} unreadable). "
                  "Original images were not changed.")
         QMessageBox.information(self, "Cropping", f"Saved {total_crops} crop(s) to:\n{output_root}")
 
