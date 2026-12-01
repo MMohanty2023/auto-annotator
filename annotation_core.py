@@ -146,21 +146,13 @@ def calculate_prediction_csv_accuracy(csv_path):
 
 
 def _default_crop_model():
-    """Configured cropping model, else the model configured in the Streamlit platform."""
+    """Configured cropping model, else the bundled pretrained model (models/yolo11n.pt)."""
     configured = beviq_settings.crop_model_path()
     if configured.is_file():
         return configured
     bundled = Path(__file__).resolve().parent / "models" / "yolo11n.pt"
     if bundled.is_file():
         return bundled
-    try:
-        cfg = json.loads((Path(__file__).resolve().parent / "brand_accuracy_tool" / "config"
-                          / "user_config.json").read_text(encoding="utf-8"))
-        other = Path(cfg.get("model_config", {}).get("model_path", ""))
-        if other.is_file():
-            return other
-    except (OSError, ValueError):
-        pass
     return configured
 
 
