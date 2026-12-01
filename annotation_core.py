@@ -1,0 +1,2646 @@
+import sys
+import os
+import cv2
+import numpy as np
+import glob
+import shutil
+import csv
+import hashlib
+import json
+import re
+import time
+import unicodedata
+from pathlib import Path
+
+
+# PyQt5 UI Framework
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QScrollArea, QPushButton, QLabel, QComboBox, QStatusBar, QFrame,
+    QMessageBox, QLineEdit, QFileDialog, QGroupBox, QRadioButton, QTextEdit,
+    QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget,
+    QCompleter, QInputDialog
+)
+from PyQt5.QtCore import Qt, QSize, pyqtSignal, QRect, QPoint, QThread
+from PyQt5.QtGui import QPainter, QColor, QPixmap, QFont, QPen, QKeySequence, QImageReader
+
+
+
+
+DEFAULT_DATASET_PATH = Path(
+    r"C:\Users\madhusmita.m_droisys\Desktop\Dataset\november 2026\new folder - annotate"
+)
+EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE = 0.5
+YOLO = None
+
+
+APP_STYLE = """
+QMainWindow, QDialog, QWidget {
+    background: #f8fafc;
+    color: #1e293b;
+    font-family: 'Segoe UI';
+    font-size: 10pt;
+}
+QToolTip {
+    background: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #64748b;
+    padding: 6px;
+}
+QPushButton {
+    background: #ffffff;
+    color: #1e293b;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 7px 11px;
+    min-height: 30px;
+}
+QPushButton:hover { background: #eef2ff; border-color: #6366f1; }
+QPushButton:pressed { background: #c7d2fe; }
+QPushButton:disabled { color: #94a3b8; background: #f1f5f9; border-color: #e2e8f0; }
+QPushButton[role="primary"] { background: #4f46e5; color: white; border-color: #6366f1; font-weight: 600; }
+QPushButton[role="success"] { background: #059669; color: white; border-color: #10b981; font-weight: 600; }
+QPushButton[role="danger"] { background: #dc2626; color: white; border-color: #ef4444; }
+QComboBox, QLineEdit, QTextEdit {
+    background: #ffffff;
+    color: #1e293b;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 5px 8px;
+    selection-background-color: #2563eb;
+}
+QComboBox:hover, QLineEdit:focus, QTextEdit:focus { border-color: #6366f1; }
+QComboBox QAbstractItemView { background: #ffffff; color: #1e293b; selection-background-color: #c7d2fe; }
+QGroupBox { border: 1px solid #cbd5e1; border-radius: 8px; margin-top: 12px; padding: 12px 8px 8px; font-weight: 600; }
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #4338ca; }
+QScrollArea { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; }
+QStatusBar { background: #eef2ff; color: #475569; border-top: 1px solid #cbd5e1; }
+QLabel#sectionTitle { color: #1e293b; font-size: 12pt; font-weight: 600; }
+QLabel#muted { color: #64748b; }
+"""
+
+
+def _normalize_accuracy_label(value):
+    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def calculate_prediction_csv_accuracy(csv_path):
+    """Calculate model accuracy from a prediction CSV without touching images."""
+    path = Path(csv_path)
+    with path.open("r", newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        return {"total": 0, "correct": 0, "incorrect": 0, "accuracy": 0.0,
+                "detected": 0, "detected_accuracy": 0.0,
+                "ground_truth_source": "Unavailable", "rows": []}
+
+    def column_name(row, candidates):
+        lowered = {str(key).strip().lower(): key for key in row}
+        for candidate in candidates:
+            if candidate.lower() in lowered:
+                return lowered[candidate.lower()]
+        return None
+
+    sample = rows[0]
+    actual_col = column_name(sample, ["Ground_Truth", "Actual_Brand", "True_Brand", "Brand_Name", "Brand"])
+    pred_col = column_name(sample, ["Predicted_Bottle", "Predicted_Brand", "Predicted"])
+    folder_col = column_name(sample, ["Folder", "Image_Folder", "Directory"])
+    if pred_col is None:
+        raise ValueError("Prediction CSV must contain Predicted_Bottle or Predicted_Brand.")
+
+    source = actual_col or "Folder (provisional)"
+    evaluated = []
+    for row in rows:
+        actual = str(row.get(actual_col, "") if actual_col else "").strip()
+        if not actual and folder_col:
+            actual = re.split(r"[\\/]", str(row.get(folder_col, "")).strip())[-1]
+        predicted = str(row.get(pred_col, "")).strip()
+        is_detected = bool(predicted) and _normalize_accuracy_label(predicted) not in {"no detection", "none", "nan"}
+        evaluated.append({
+            "image": row.get("Image", row.get("Image_Name", "")),
+            "actual": actual or "GROUND TRUTH MISSING",
+            "predicted": predicted or "NO DETECTION",
+            "correct": bool(actual) and is_detected and _normalize_accuracy_label(actual) == _normalize_accuracy_label(predicted),
+        })
+    correct = sum(1 for row in evaluated if row["correct"])
+    detected = sum(1 for row in evaluated if row["predicted"] != "NO DETECTION")
+    detected_correct = sum(1 for row in evaluated if row["correct"] and row["predicted"] != "NO DETECTION")
+    return {
+        "total": len(evaluated),
+        "correct": correct,
+        "incorrect": len(evaluated) - correct,
+        "accuracy": round(correct / len(evaluated) * 100, 2) if evaluated else 0.0,
+        "detected": detected,
+        "detected_accuracy": round(detected_correct / detected * 100, 2) if detected else 0.0,
+        "ground_truth_source": source,
+        "rows": evaluated,
+    }
+
+
+
+
+def _get_yolo():
+    global YOLO
+    if YOLO is None:
+        from ultralytics import YOLO as yolo_class
+        YOLO = yolo_class
+    return YOLO
+
+
+
+
+def _path_key(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+
+
+def _legacy_transfer_annotations_by_visual_alignment(reference_image, target_image, annotations):
+    """Experimental ORB/homography transfer for visually similar images."""
+    reference = cv2.imread(str(reference_image))
+    target = cv2.imread(str(target_image))
+    if reference is None or target is None:
+        return [], 0.0, "image could not be decoded"
+
+
+    reference_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
+    target_gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    orb = cv2.ORB_create(nfeatures=4000)
+    reference_points, reference_descriptors = orb.detectAndCompute(
+        reference_gray, None
+    )
+    target_points, target_descriptors = orb.detectAndCompute(target_gray, None)
+    if (reference_descriptors is None or target_descriptors is None
+            or len(reference_points) < 12 or len(target_points) < 12):
+        return [], 0.0, "not enough visual features"
+
+
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    pairs = matcher.knnMatch(reference_descriptors, target_descriptors, k=2)
+    matches = [
+        first for pair in pairs if len(pair) == 2
+        for first, second in [pair] if first.distance < 0.75 * second.distance
+    ]
+    if len(matches) < 12:
+        return [], 0.0, f"only {len(matches)} reliable feature matches"
+
+
+    source_points = np.float32([
+        reference_points[match.queryIdx].pt for match in matches
+    ]).reshape(-1, 1, 2)
+    destination_points = np.float32([
+        target_points[match.trainIdx].pt for match in matches
+    ]).reshape(-1, 1, 2)
+    homography, mask = cv2.findHomography(
+        source_points, destination_points, cv2.RANSAC, 5.0
+    )
+    if homography is None or mask is None:
+        return [], 0.0, "homography could not be estimated"
+
+
+    inlier_count = int(mask.ravel().sum())
+    inlier_ratio = inlier_count / max(1, len(matches))
+    if inlier_count < 8 or inlier_ratio < 0.25:
+        return [], 0.0, (
+            f"weak alignment ({inlier_count} inliers, {inlier_ratio:.0%})"
+        )
+
+
+    target_height, target_width = target.shape[:2]
+    transferred = []
+    for annotation in annotations:
+        corners = np.float32([
+            [annotation["x1"], annotation["y1"]],
+            [annotation["x2"], annotation["y1"]],
+            [annotation["x2"], annotation["y2"]],
+            [annotation["x1"], annotation["y2"]],
+        ]).reshape(-1, 1, 2)
+        warped = cv2.perspectiveTransform(corners, homography).reshape(-1, 2)
+        if not np.isfinite(warped).all():
+            continue
+        inside = (
+            (warped[:, 0] >= 0) & (warped[:, 0] <= target_width)
+            & (warped[:, 1] >= 0) & (warped[:, 1] <= target_height)
+        )
+        if int(inside.sum()) < 3:
+            continue
+
+
+        x1 = max(0.0, float(warped[:, 0].min()))
+        y1 = max(0.0, float(warped[:, 1].min()))
+        x2 = min(float(target_width), float(warped[:, 0].max()))
+        y2 = min(float(target_height), float(warped[:, 1].max()))
+        box_width, box_height = x2 - x1, y2 - y1
+        box_area_ratio = (box_width * box_height) / (
+            float(target_width) * float(target_height)
+        )
+        if (box_width < 3 or box_height < 3
+                or box_area_ratio < 0.0002 or box_area_ratio > 0.85):
+            continue
+        transferred.append({
+            "class": "0",
+            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+        })
+
+
+    if not transferred:
+        return [], 0.0, "alignment found, but transformed box was not plausible"
+    alignment_score = min(1.0, inlier_count / 30.0) * inlier_ratio
+    return transferred, alignment_score, (
+        f"experimental alignment: {inlier_count} inliers, "
+        f"{inlier_ratio:.0%} inlier ratio"
+    )
+
+
+
+
+def _box_is_plausible(x1, y1, x2, y2, image_width, image_height):
+    width = x2 - x1
+    height = y2 - y1
+    area_ratio = (width * height) / max(1.0, image_width * image_height)
+    return width >= 3 and height >= 3 and 0.00005 <= area_ratio <= 0.85
+
+
+def project_annotation_box(annotation, homography, image_width, image_height):
+    """Project one reference box into a target image and validate its bounds."""
+    corners = np.float32([
+        [annotation["x1"], annotation["y1"]],
+        [annotation["x2"], annotation["y1"]],
+        [annotation["x2"], annotation["y2"]],
+        [annotation["x1"], annotation["y2"]],
+    ]).reshape(-1, 1, 2)
+    warped = cv2.perspectiveTransform(corners, homography).reshape(-1, 2)
+    if not np.isfinite(warped).all():
+        return None
+    inside = (
+        (warped[:, 0] >= 0) & (warped[:, 0] <= image_width)
+        & (warped[:, 1] >= 0) & (warped[:, 1] <= image_height)
+    )
+    if int(inside.sum()) < 3:
+        return None
+    x1 = max(0.0, float(warped[:, 0].min()))
+    y1 = max(0.0, float(warped[:, 1].min()))
+    x2 = min(float(image_width), float(warped[:, 0].max()))
+    y2 = min(float(image_height), float(warped[:, 1].max()))
+    if not _box_is_plausible(x1, y1, x2, y2, image_width, image_height):
+        return None
+    return {
+        "class": annotation.get("class", "0"),
+        "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+    }
+
+
+def tighten_annotation_box(image, annotation):
+    """Trim plain background around a transferred box while preserving its class."""
+    height, width = image.shape[:2]
+    x1 = max(0, min(width - 1, int(round(annotation["x1"]))))
+    y1 = max(0, min(height - 1, int(round(annotation["y1"]))))
+    x2 = max(x1 + 1, min(width, int(round(annotation["x2"]))))
+    y2 = max(y1 + 1, min(height, int(round(annotation["y2"]))))
+    roi = image[y1:y2, x1:x2]
+    if roi.shape[0] < 8 or roi.shape[1] < 8:
+        return annotation.copy()
+
+    border = max(1, min(5, roi.shape[0] // 8, roi.shape[1] // 8))
+    border_pixels = np.concatenate([
+        roi[:border].reshape(-1, 3),
+        roi[-border:].reshape(-1, 3),
+        roi[:, :border].reshape(-1, 3),
+        roi[:, -border:].reshape(-1, 3),
+    ])
+    background = np.median(border_pixels, axis=0)
+    difference = np.linalg.norm(roi.astype(np.float32) - background, axis=2)
+    threshold = max(18.0, float(np.percentile(difference, 70)))
+    mask = (difference > threshold).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    component_count, labels, component_stats, _ = cv2.connectedComponentsWithStats(mask)
+    if component_count > 1:
+        largest_index = 1 + int(np.argmax(component_stats[1:, cv2.CC_STAT_AREA]))
+        largest_component = int(component_stats[largest_index, cv2.CC_STAT_AREA])
+        foreground_pixels = int(np.count_nonzero(mask))
+        if largest_component < max(12, int(foreground_pixels * 0.35)):
+            return annotation.copy()
+        residual = roi[labels != largest_index]
+        if len(residual) and float(np.std(residual.astype(np.float32))) > 12.0:
+            return annotation.copy()
+    ys, xs = np.where(mask > 0)
+    if len(xs) < max(8, int(roi.shape[0] * roi.shape[1] * 0.01)):
+        return annotation.copy()
+    local_x1, local_x2 = int(xs.min()), int(xs.max()) + 1
+    local_y1, local_y2 = int(ys.min()), int(ys.max()) + 1
+    foreground_area = (local_x2 - local_x1) * (local_y2 - local_y1)
+    roi_area = roi.shape[0] * roi.shape[1]
+    if foreground_area / max(1, roi_area) > 0.85:
+        return annotation.copy()
+    padding = 2
+    return {
+        "class": annotation.get("class", "0"),
+        "x1": max(0.0, float(x1 + local_x1 - padding)),
+        "y1": max(0.0, float(y1 + local_y1 - padding)),
+        "x2": min(float(width), float(x1 + local_x2 + padding)),
+        "y2": min(float(height), float(y1 + local_y2 + padding)),
+    }
+
+
+def _reference_region(reference_gray, annotation):
+    height, width = reference_gray.shape[:2]
+    x1, y1 = float(annotation["x1"]), float(annotation["y1"])
+    x2, y2 = float(annotation["x2"]), float(annotation["y2"])
+    box_width, box_height = x2 - x1, y2 - y1
+    if box_width < 3 or box_height < 3:
+        return None
+    margin_x = max(4.0, box_width * 0.35)
+    margin_y = max(4.0, box_height * 0.35)
+    crop_x1 = max(0, int(np.floor(x1 - margin_x)))
+    crop_y1 = max(0, int(np.floor(y1 - margin_y)))
+    crop_x2 = min(width, int(np.ceil(x2 + margin_x)))
+    crop_y2 = min(height, int(np.ceil(y2 + margin_y)))
+    template = reference_gray[crop_y1:crop_y2, crop_x1:crop_x2]
+    if template.size == 0:
+        return None
+    return template, (x1 - crop_x1, y1 - crop_y1, x2 - crop_x1, y2 - crop_y1)
+
+
+def _match_reference_region(reference_gray, target_gray, annotation):
+    prepared = _reference_region(reference_gray, annotation)
+    if prepared is None:
+        return None, 0.0
+    template, relative_box = prepared
+    target_height, target_width = target_gray.shape[:2]
+    best_score = -1.0
+    best_box = None
+    # The same brand can appear on a full poster as well as on a small bottle
+    # label.  A fixed lower bound of 0.45 misses the small logo and then the
+    # best remaining match is often the whole label or a medallion.  Search
+    # logarithmically so small and large package presentations are both tested.
+    for scale in np.geomspace(0.20, 2.5, 26):
+        scaled_width = max(3, int(round(template.shape[1] * scale)))
+        scaled_height = max(3, int(round(template.shape[0] * scale)))
+        if scaled_width > target_width or scaled_height > target_height:
+            continue
+        scaled_template = cv2.resize(
+            template, (scaled_width, scaled_height), interpolation=cv2.INTER_AREA
+        )
+        result = cv2.matchTemplate(target_gray, scaled_template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, location = cv2.minMaxLoc(result)
+        if score > best_score:
+            best_score = float(score)
+            x1, y1, x2, y2 = relative_box
+            best_box = {
+                "class": annotation.get("class", "0"),
+                "x1": location[0] + x1 * scale,
+                "y1": location[1] + y1 * scale,
+                "x2": location[0] + x2 * scale,
+                "y2": location[1] + y2 * scale,
+            }
+    if best_box is None or not _box_is_plausible(
+            best_box["x1"], best_box["y1"], best_box["x2"], best_box["y2"],
+            target_width, target_height):
+        return None, 0.0
+    for key, limit in (("x1", target_width), ("x2", target_width),
+                       ("y1", target_height), ("y2", target_height)):
+        best_box[key] = max(0.0, min(float(limit), best_box[key]))
+    return best_box, max(0.0, best_score)
+
+
+def _find_reference_homography(reference_gray, target_gray):
+    orb = cv2.ORB_create(nfeatures=4000)
+    reference_points, reference_descriptors = orb.detectAndCompute(
+        reference_gray, None
+    )
+    target_points, target_descriptors = orb.detectAndCompute(target_gray, None)
+    if (reference_descriptors is None or target_descriptors is None
+            or len(reference_points) < 12 or len(target_points) < 12):
+        return None, 0.0, "not enough visual features"
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    pairs = matcher.knnMatch(reference_descriptors, target_descriptors, k=2)
+    matches = [
+        first for pair in pairs if len(pair) == 2
+        for first, second in [pair] if first.distance < 0.75 * second.distance
+    ]
+    if len(matches) < 12:
+        return None, 0.0, f"only {len(matches)} reliable feature matches"
+    source_points = np.float32([
+        reference_points[match.queryIdx].pt for match in matches
+    ]).reshape(-1, 1, 2)
+    destination_points = np.float32([
+        target_points[match.trainIdx].pt for match in matches
+    ]).reshape(-1, 1, 2)
+    homography, mask = cv2.findHomography(
+        source_points, destination_points, cv2.RANSAC, 5.0
+    )
+    if homography is None or mask is None:
+        return None, 0.0, "homography could not be estimated"
+    inlier_count = int(mask.ravel().sum())
+    inlier_ratio = inlier_count / max(1, len(matches))
+    if inlier_count < 8 or inlier_ratio < 0.25:
+        return None, 0.0, (
+            f"weak alignment ({inlier_count} inliers, {inlier_ratio:.0%} inlier ratio)"
+        )
+    score = min(1.0, inlier_count / 30.0) * inlier_ratio
+    return homography, score, (
+        f"ORB alignment: {inlier_count} inliers, {inlier_ratio:.0%} inlier ratio"
+    )
+
+
+def transfer_annotations_by_visual_alignment(reference_image, target_image, annotations):
+    """Transfer reference boxes using homography, then multi-scale matching."""
+    reference = cv2.imread(str(reference_image))
+    target = cv2.imread(str(target_image))
+    if reference is None or target is None:
+        return [], 0.0, "image could not be decoded"
+    if not annotations:
+        return [], 0.0, "reference has no annotations"
+    reference_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
+    target_gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    target_height, target_width = target.shape[:2]
+    fallback_boxes = []
+    fallback_scores = []
+    fallback_reason = ""
+    for annotation in annotations:
+        box, match_score = _match_reference_region(
+            reference_gray, target_gray, annotation
+        )
+        if box is None:
+            fallback_reason = "fallback match failed"
+            break
+        fallback_boxes.append(tighten_annotation_box(target, box))
+        fallback_scores.append(match_score)
+    fallback_score = min(fallback_scores) if fallback_scores else 0.0
+    if (fallback_boxes and len(fallback_boxes) == len(annotations)
+            and fallback_score >= 0.55):
+        return fallback_boxes, fallback_score, (
+            f"fallback multi-scale match; score {fallback_score:.0%}"
+        )
+
+    homography, score, reason = _find_reference_homography(
+        reference_gray, target_gray
+    )
+    if homography is not None:
+        projected = [
+            project_annotation_box(annotation, homography, target_width, target_height)
+            for annotation in annotations
+        ]
+        if all(projected):
+            projected = [tighten_annotation_box(target, box) for box in projected]
+            return projected, score, reason
+    # Never save a partial Name + Symbol result.  A partial result is more
+    # dangerous than a review item because it looks complete in the grid.
+    if len(fallback_boxes) != len(annotations):
+        return [], 0.0, (
+            f"not all reference boxes matched; {len(fallback_boxes)} of "
+            f"{len(annotations)} boxes matched ({reason})"
+        )
+    if not fallback_boxes:
+        return [], 0.0, f"{fallback_reason or 'fallback match failed'}: {reason}"
+    return fallback_boxes, fallback_score, (
+        f"fallback multi-scale match after {reason}; "
+        f"score {fallback_score:.0%}"
+    )
+
+
+def read_class_names(source):
+    """Return a stable class-name-to-ID mapping from a file or iterable."""
+    if isinstance(source, (str, Path)):
+        values = Path(source).read_text(encoding="utf-8").splitlines()
+    else:
+        values = list(source)
+    names = [str(value).strip() for value in values if str(value).strip()]
+    return {name: index for index, name in enumerate(names)}
+
+
+def filter_detections(detections, class_names, mode):
+    """Filter model detections by semantic name/symbol mode."""
+    filtered = []
+    for detection in detections:
+        class_name = str(class_names.get(detection["class_id"], "")).lower()
+        is_name = any(term in class_name for term in ("name", "text"))
+        is_symbol = any(term in class_name for term in ("symbol", "logo"))
+        is_background = any(term in class_name for term in ("background", "other"))
+        if mode == "name" and is_name:
+            filtered.append(detection)
+        elif mode == "symbol" and is_symbol:
+            filtered.append(detection)
+        elif mode in {"name_symbol", "all"} and not is_background:
+            filtered.append(detection)
+    return filtered
+
+
+def detection_to_yolo_line(detection, image_width, image_height, output_class_id):
+    """Serialize one xyxy detection as a normalized YOLO label line."""
+    x1, y1, x2, y2 = (float(value) for value in detection["box"])
+    x1 = max(0.0, min(x1, float(image_width)))
+    y1 = max(0.0, min(y1, float(image_height)))
+    x2 = max(0.0, min(x2, float(image_width)))
+    y2 = max(0.0, min(y2, float(image_height)))
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("detection box must have positive width and height")
+    xc = ((x1 + x2) / 2.0) / image_width
+    yc = ((y1 + y2) / 2.0) / image_height
+    width = (x2 - x1) / image_width
+    height = (y2 - y1) / image_height
+    return f"{output_class_id} {xc:.6f} {yc:.6f} {width:.6f} {height:.6f}"
+
+
+def annotations_to_yolo_label_text(annotations, image_width, image_height,
+                                   output_class_id="0"):
+    """Serialize all valid image-space boxes as normalized YOLO labels."""
+    lines = []
+    for annotation in annotations:
+        x1 = max(0.0, min(float(image_width), float(annotation["x1"])))
+        y1 = max(0.0, min(float(image_height), float(annotation["y1"])))
+        x2 = max(0.0, min(float(image_width), float(annotation["x2"])))
+        y2 = max(0.0, min(float(image_height), float(annotation["y2"])))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        xc = ((x1 + x2) / 2.0) / image_width
+        yc = ((y1 + y2) / 2.0) / image_height
+        bw = (x2 - x1) / image_width
+        bh = (y2 - y1) / image_height
+        lines.append(f"{output_class_id} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def annotations_for_mode(annotations, mode):
+    """Prepare the manually drawn reference as the requested single target box."""
+    valid = [item for item in annotations if _box_is_plausible(
+        float(item.get("x1", 0)), float(item.get("y1", 0)),
+        float(item.get("x2", 0)), float(item.get("y2", 0)),
+        max(float(item.get("x2", 0)), 1.0),
+        max(float(item.get("y2", 0)), 1.0),
+    )]
+    if not valid:
+        return []
+    if mode == "Name + Symbol":
+        # The requested YOLO output is one class-0 box, not two boxes.  If a
+        # user drew name and symbol separately, union them before transfer.
+        return [{
+            "class": valid[0].get("class", "0"),
+            "x1": min(float(item["x1"]) for item in valid),
+            "y1": min(float(item["y1"]) for item in valid),
+            "x2": max(float(item["x2"]) for item in valid),
+            "y2": max(float(item["y2"]) for item in valid),
+        }]
+    if len(valid) != 1:
+        return []
+    return [valid[0].copy()]
+
+
+class AnnotationBatchWorker(QThread):
+    progress = pyqtSignal(int, int, str)
+    completed = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+
+    def __init__(self, brand_folder, reference_path, image_paths, weights_path,
+                 confidence_threshold, mode, report_path, parent=None,
+                 reference_annotations=None, use_reference_transfer=False):
+        super().__init__(parent)
+        self.brand_folder = str(brand_folder)
+        self.reference_path = str(reference_path)
+        self.image_paths = [str(path) for path in image_paths]
+        self.weights_path = str(weights_path)
+        self.confidence_threshold = confidence_threshold
+        self.mode = mode
+        self.report_path = str(report_path)
+        self.reference_annotations = [
+            annotation.copy() for annotation in (reference_annotations or [])
+        ]
+        self.use_reference_transfer = use_reference_transfer
+
+
+    def run(self):
+        started = time.perf_counter()
+        generated = []
+        try:
+            model = None
+            if not self.use_reference_transfer:
+                model = _get_yolo()(self.weights_path)
+                names = model.names
+                if not isinstance(names, dict):
+                    names = dict(enumerate(names))
+                class_zero_name = next(
+                    (name for class_id, name in names.items()
+                     if str(class_id) == "0"),
+                    None,
+                )
+                if len(names) != 1 or str(class_zero_name) != "Brand_Label":
+                    detected_classes = ", ".join(
+                        f"{class_id}: {name}" for class_id, name in names.items()
+                    ) or "none"
+                    raise ValueError(
+                        f"The selected model has classes [{detected_classes}], but "
+                        "Annotate for All requires exactly one class: "
+                        "0: Brand_Label. The reference box does not train the model. "
+                        "Use train_brand_model.py with varied, corrected examples "
+                        "for this mode, then select its best.pt weights."
+                    )
+
+
+            rows = [{
+                "image_filename": Path(self.reference_path).name,
+                "brand_folder": Path(self.brand_folder).name,
+                "annotation_status": "reference",
+                "confidence": "",
+                "reason_for_skipping": "manually annotated reference image",
+            }]
+            previews = {}
+            counts = {
+                "success": 0, "skipped_existing": 0, "low_confidence": 0,
+                "missing": 0, "failed": 0,
+            }
+
+
+            for index, image_path in enumerate(self.image_paths, 1):
+                path = Path(image_path)
+                label_path = path.with_suffix(".txt")
+                row = {
+                    "image_filename": path.name,
+                    "brand_folder": Path(self.brand_folder).name,
+                    "annotation_status": "",
+                    "confidence": "",
+                    "reason_for_skipping": "",
+                }
+                if label_path.exists():
+                    counts["skipped_existing"] += 1
+                    row["annotation_status"] = "skipped_existing"
+                    row["reason_for_skipping"] = "label file already exists"
+                    rows.append(row)
+                    self.progress.emit(index, len(self.image_paths), path.name)
+                    continue
+
+
+                try:
+                    image = cv2.imread(str(path))
+                    if image is None:
+                        raise ValueError("image could not be decoded")
+                    candidates = []
+                    if self.use_reference_transfer:
+                        boxes, alignment_score, inference_reason = (
+                            transfer_annotations_by_visual_alignment(
+                                self.reference_path, path,
+                                self.reference_annotations,
+                            )
+                        )
+                        for annotation in boxes:
+                            annotation["alignment_score"] = alignment_score
+                            candidates.append((alignment_score, annotation))
+                    else:
+                        result = model.predict(
+                            source=image, conf=0.001, verbose=False
+                        )[0]
+                        boxes = result.boxes
+                        inference_reason = ""
+                        if boxes is not None:
+                            for box in boxes:
+                                if int(box.cls[0].item()) != 0:
+                                    continue
+                                confidence = float(box.conf[0].item())
+                                x1, y1, x2, y2 = [
+                                    float(value) for value in box.xyxy[0].tolist()
+                                ]
+                                height, width = image.shape[:2]
+                                x1 = max(0.0, min(x1, float(width)))
+                                y1 = max(0.0, min(y1, float(height)))
+                                x2 = max(0.0, min(x2, float(width)))
+                                y2 = max(0.0, min(y2, float(height)))
+                                if x2 > x1 and y2 > y1:
+                                    candidates.append((confidence, {
+                                        "class": "0", "x1": x1, "y1": y1,
+                                        "x2": x2, "y2": y2,
+                                        "confidence": confidence,
+                                    }))
+
+
+                    if not candidates:
+                        counts["missing"] += 1
+                        row["annotation_status"] = "missing"
+                        row["reason_for_skipping"] = (
+                            inference_reason or "no valid class-0 box found"
+                        )
+                    else:
+                        confidence, annotation = max(candidates, key=lambda item: item[0])
+                        selected_annotations = (
+                            [item[1] for item in candidates]
+                            if self.use_reference_transfer else [annotation]
+                        )
+                        if self.use_reference_transfer:
+                            confidence = min(item[0] for item in candidates)
+                        row["confidence"] = f"{confidence:.6f}"
+                        if confidence < self.confidence_threshold:
+                            counts["low_confidence"] += 1
+                            previews[_path_key(path)] = selected_annotations
+                            row["annotation_status"] = "low_confidence"
+                            if self.use_reference_transfer:
+                                row["reason_for_skipping"] = (
+                                    f"{inference_reason}; below experimental "
+                                    "auto-save score, preview only"
+                                )
+                            else:
+                                row["reason_for_skipping"] = (
+                                    "below auto-save confidence threshold; preview only"
+                                )
+                        else:
+                            height, width = image.shape[:2]
+                            label_text = annotations_to_yolo_label_text(
+                                selected_annotations, width, height
+                            )
+                            if not label_text:
+                                raise ValueError("no valid annotation boxes")
+                            created_file = False
+                            try:
+                                with open(label_path, "x", encoding="utf-8") as handle:
+                                    created_file = True
+                                    handle.write(label_text)
+                            except FileExistsError:
+                                counts["skipped_existing"] += 1
+                                row["annotation_status"] = "skipped_existing"
+                                row["reason_for_skipping"] = (
+                                    "label file appeared during inference; preserved"
+                                )
+                            except Exception:
+                                if created_file:
+                                    try:
+                                        label_path.unlink()
+                                    except OSError:
+                                        pass
+                                raise
+                            else:
+                                counts["success"] += 1
+                                row["annotation_status"] = "success"
+                                if self.use_reference_transfer:
+                                    row["reason_for_skipping"] = (
+                                        f"{inference_reason}; experimental box "
+                                        "saved, manual review recommended"
+                                    )
+                                generated.append({
+                                    "label_path": str(label_path.resolve()),
+                                    "sha256": hashlib.sha256(
+                                        label_text.encode("utf-8")
+                                    ).hexdigest(),
+                                })
+                except Exception as error:
+                    counts["failed"] += 1
+                    row["annotation_status"] = "failed"
+                    row["reason_for_skipping"] = str(error)
+
+
+                rows.append(row)
+                self.progress.emit(index, len(self.image_paths), path.name)
+
+
+            with open(self.report_path, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=[
+                    "image_filename", "brand_folder", "annotation_status",
+                    "confidence", "reason_for_skipping",
+                ])
+                writer.writeheader()
+                writer.writerows(rows)
+
+
+            manifest_path = str(Path(self.report_path).with_suffix(".undo.json"))
+            manifest = {
+                "brand_folder": str(Path(self.brand_folder).resolve()),
+                "generated": generated,
+            }
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle, indent=2)
+
+
+            self.completed.emit({
+                "counts": counts,
+                "total_images": len(self.image_paths) + 1,
+                "processing_seconds": time.perf_counter() - started,
+                "previews": previews,
+                "report_path": self.report_path,
+                "manifest_path": manifest_path,
+                "mode": self.mode,
+                "brand_folder": self.brand_folder,
+                "method": (
+                    "experimental_reference_transfer"
+                    if self.use_reference_transfer else "yolo"
+                ),
+            })
+        except Exception as error:
+            for entry in generated:
+                try:
+                    label_path = Path(entry["label_path"])
+                    if label_path.is_file() and _sha256_file(label_path) == entry["sha256"]:
+                        label_path.unlink()
+                except OSError:
+                    pass
+            self.failed.emit(str(error))
+
+
+
+
+# ==============================================================================
+# PART 1: PIPELINE AUTOMATION CONTROL PANEL (Originally Gui_3.py)
+# ==============================================================================
+class PipelineControlDialog(QDialog):
+    """
+    Houses the automated pipeline operations converted to native PyQt5 layout
+    to avoid running broken cross-framework event loops.
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Account360 AI Dataset Pipeline Control 🚀")
+        self.resize(750, 750)
+        self.detected_model = str(
+            Path(__file__).resolve().parent / "shape_detection_model_v8_30042026.pt"
+        )
+        self.setup_ui()
+        if DEFAULT_DATASET_PATH.is_dir():
+            self.src_entry.setText(str(DEFAULT_DATASET_PATH))
+
+
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+
+        # --- PATH CONFIGURATION ---
+        path_group = QGroupBox(" Global Path Configuration Defaults ")
+        path_layout = QGridLayout(path_group)
+        
+        path_layout.addWidget(QLabel("Input / Source Folder:"), 0, 0)
+        self.src_entry = QLineEdit()
+        path_layout.addWidget(self.src_entry, 0, 1)
+        btn_src = QPushButton("Browse")
+        btn_src.clicked.connect(lambda: self.browse_path(self.src_entry, is_dir=True))
+        path_layout.addWidget(btn_src, 0, 2)
+
+
+        path_layout.addWidget(QLabel("Output / Destination Folder:"), 1, 0)
+        self.dest_entry = QLineEdit()
+        path_layout.addWidget(self.dest_entry, 1, 1)
+        btn_dest = QPushButton("Browse")
+        btn_dest.clicked.connect(lambda: self.browse_path(self.dest_entry, is_dir=True))
+        path_layout.addWidget(btn_dest, 1, 2)
+
+
+        path_layout.addWidget(QLabel("Reference classes.txt File:"), 2, 0)
+        self.class_entry = QLineEdit()
+        path_layout.addWidget(self.class_entry, 2, 1)
+        btn_class = QPushButton("Browse")
+        btn_class.clicked.connect(lambda: self.browse_path(self.class_entry, is_dir=False))
+        path_layout.addWidget(btn_class, 2, 2)
+        
+        layout.addWidget(path_group)
+
+
+        # --- MIDDLE SETTINGS ---
+        mid_layout = QHBoxLayout()
+        
+        crop_group = QGroupBox(" Cropping Limit Settings ")
+        crop_vbox = QVBoxLayout(crop_group)
+        crop_vbox.addWidget(QLabel("Max Images to Crop per Brand:\n(Leave 0 or blank for ALL)"))
+        self.crop_limit_entry = QLineEdit("0")
+        crop_vbox.addWidget(self.crop_limit_entry)
+        mid_layout.addWidget(crop_group)
+
+
+        transfer_group = QGroupBox(" Folder Transfer Configuration ")
+        trans_vbox = QVBoxLayout(transfer_group)
+        self.radio_move = QRadioButton("Move Folders (Cut-Paste)")
+        self.radio_move.setChecked(True)
+        self.radio_copy = QRadioButton("Copy Folders (Duplicate)")
+        trans_vbox.addWidget(self.radio_move)
+        trans_vbox.addWidget(self.radio_copy)
+        mid_layout.addWidget(transfer_group)
+        
+        layout.addLayout(mid_layout)
+
+
+        # --- BRAND PASTE AREA ---
+        brand_group = QGroupBox(" Step 5: Copy / Paste Filtered Brand Names Here (One name per line) ")
+        brand_vbox = QVBoxLayout(brand_group)
+        self.brand_text_area = QTextEdit()
+        self.brand_text_area.setMaximumHeight(100)
+        brand_vbox.addWidget(self.brand_text_area)
+        layout.addWidget(brand_group)
+
+
+        # --- EXECUTION UTILITIES ---
+        action_group = QGroupBox(" Pipeline Execution Tools ")
+        action_grid = QGridLayout(action_group)
+        
+        btn_clean = QPushButton("1. Clean Dataset")
+        btn_clean.clicked.connect(self.run_cleanup)
+        action_grid.addWidget(btn_clean, 0, 0)
+
+
+        btn_rename = QPushButton("2. Smart Renaming")
+        btn_rename.clicked.connect(self.run_rename)
+        action_grid.addWidget(btn_rename, 0, 1)
+
+
+        btn_sync = QPushButton("3. Sync Class IDs")
+        btn_sync.clicked.connect(self.run_class_sync)
+        action_grid.addWidget(btn_sync, 1, 0)
+
+
+        btn_crop = QPushButton("4. YOLO Brand Cropping")
+        btn_crop.clicked.connect(self.run_yolo_cropping)
+        action_grid.addWidget(btn_crop, 1, 1)
+
+
+        self.btn_transfer = QPushButton("5. Execute Filtered Folder Transfer (Move/Copy)")
+        self.btn_transfer.clicked.connect(self.run_folder_transfer)
+        action_grid.addWidget(self.btn_transfer, 2, 0, 1, 2)
+        
+        layout.addWidget(action_group)
+
+
+        # --- LOG SCREEN ---
+        layout.addWidget(QLabel(" Real-Time Process Logs "))
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setStyleSheet("background-color: #1e1e1e; color: #a9b7c6; font-family: Consolas; font-size: 11px;")
+        layout.addWidget(self.log_text)
+
+
+    def browse_path(self, target_entry, is_dir=True):
+        if is_dir:
+            path = QFileDialog.getExistingDirectory(self, "Select Directory")
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Select File", "", "Text Files (.txt);;All Files ()")
+        if path:
+            target_entry.setText(os.path.normpath(path))
+
+
+    def log(self, message):
+        self.log_text.append(message)
+        QApplication.processEvents()
+
+
+    # CORE LOGIC CONVERTED DIRECTLY FROM TKINTER METHODS
+    def run_cleanup(self):
+        src = self.src_entry.text().strip()
+        if not src:
+            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
+            return
+        self.log("▶ Starting Dataset Cleanup Operations...")
+        try:
+            total_deleted = 0
+            image_exts = {'.jpg', '.jpeg', '.png'}
+            allowed_exts = {'.jpg', '.jpeg', '.png', '.txt'}
+
+
+            for folder in os.listdir(src):
+                sub_dir = os.path.join(src, folder)
+                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
+                    continue
+
+
+                all_files = os.listdir(sub_dir)
+                for file in all_files:
+                    file_path = os.path.join(sub_dir, file)
+                    if not os.path.isfile(file_path):
+                        continue
+                    ext = Path(file).suffix.lower()
+
+
+                    if ext not in allowed_exts:
+                        if file != "classes.txt":
+                            os.remove(file_path)
+                            self.log(f"🗑️ Removed unsupported extension file: {file}")
+                            total_deleted += 1
+                            continue
+
+
+                    if ext == '.txt' and file != "classes.txt":
+                        if os.path.getsize(file_path) == 0:
+                            os.remove(file_path)
+                            self.log(f"🗑️ Removed 0KB text label: {file}")
+                            total_deleted += 1
+                            stem = Path(file).stem
+                            for img_ext in image_exts:
+                                potential_img = os.path.join(sub_dir, f"{stem}{img_ext}")
+                                if os.path.exists(potential_img):
+                                    os.remove(potential_img)
+                                    self.log(f"🗑️ Removed parent image of 0KB text file: {Path(potential_img).name}")
+                                    total_deleted += 1
+                            continue
+
+
+                remaining_files = os.listdir(sub_dir)
+                for file in remaining_files:
+                    file_path = os.path.join(sub_dir, file)
+                    if not os.path.isfile(file_path):
+                        continue
+                    ext = Path(file).suffix.lower()
+                    if ext in image_exts:
+                        stem = Path(file).stem
+                        matching_txt = os.path.join(sub_dir, f"{stem}.txt")
+                        has_labels_present = any(f.endswith('.txt') and f != "classes.txt" for f in remaining_files)
+                        if has_labels_present and not os.path.exists(matching_txt):
+                            os.remove(file_path)
+                            self.log(f"🗑️ Removed image lacking coordinate labels: {file}")
+                            total_deleted += 1
+
+
+            self.log(f"✅ Cleanup finished. Cleaned up {total_deleted} invalid/corrupted files.")
+            QMessageBox.information(self, "Success", f"Cleanup completed! Removed {total_deleted} files.")
+        except Exception as e:
+            self.log(f"❌ Error during cleanup: {str(e)}")
+
+
+    def run_rename(self):
+        src = self.src_entry.text().strip()
+        if not src:
+            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
+            return
+        self.log("▶ Starting File Renaming Stage...")
+        try:
+            image_extensions = {'.jpg', '.jpeg', '.png'}
+            for folder in os.listdir(src):
+                sub_dir = os.path.join(src, folder)
+                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
+                    continue
+                self.log(f"Processing directory: {folder}")
+                all_items = os.listdir(sub_dir)
+                images = [f for f in all_items if Path(f).suffix.lower() in image_extensions]
+                txts = {Path(f).stem: f for f in all_items if Path(f).suffix.lower() == '.txt' and f != "classes.txt"}
+                temp_renamed = []
+
+
+                for count, img_file in enumerate(images):
+                    img_path = os.path.join(sub_dir, img_file)
+                    img_stem = Path(img_file).stem
+                    temp_img_name = f"temp_{folder}file{count}{Path(img_file).suffix}"
+                    temp_img_path = os.path.join(sub_dir, temp_img_name)
+                    
+                    temp_txt_path = None
+                    txt_path = None
+                    if img_stem in txts:
+                        txt_file = txts[img_stem]
+                        txt_path = os.path.join(sub_dir, txt_file)
+                        temp_txt_name = f"temp_{folder}file{count}.txt"
+                        temp_txt_path = os.path.join(sub_dir, temp_txt_name)
+                    
+                    os.rename(img_path, temp_img_path)
+                    if txt_path and temp_txt_path:
+                        os.rename(txt_path, temp_txt_path)
+                    temp_renamed.append((temp_img_path, temp_txt_path, count))
+
+
+                for temp_img, temp_txt, idx in temp_renamed:
+                    final_img = os.path.join(sub_dir, f"{folder}_{idx}.jpg")
+                    os.rename(temp_img, final_img)
+                    if temp_txt:
+                        final_txt = os.path.join(sub_dir, f"{folder}_{idx}.txt")
+                        os.rename(temp_txt, final_txt)
+
+
+            self.log("✅ Dataset files renamed safely.")
+            QMessageBox.information(self, "Success", "File renaming completed successfully!")
+        except Exception as e:
+            self.log(f"❌ Error during Rename step: {str(e)}")
+
+
+    def run_class_sync(self):
+        src = self.src_entry.text().strip()
+        ref_class_file = self.class_entry.text().strip()
+        if not src or not ref_class_file or not os.path.exists(ref_class_file):
+            QMessageBox.critical(self, "Error", "Input path or Reference classes.txt file is missing!")
+            return
+        self.log("▶ Syncing Class Labels...")
+        try:
+            with open(ref_class_file, "r") as f:
+                class_name_list = f.read().strip().split("\n")
+            all_dirs = [d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))]
+            unmatched = []
+
+
+            for dir_name in all_dirs:
+                if dir_name not in class_name_list:
+                    unmatched.append(dir_name)
+                    continue
+                dir_path = os.path.join(src, dir_name)
+                dst_classes_path = os.path.join(dir_path, "classes.txt")
+                if os.path.exists(dst_classes_path):
+                    os.remove(dst_classes_path)
+                shutil.copy(ref_class_file, dst_classes_path)
+                new_id = class_name_list.index(dir_name)
+                
+                for filepath in glob.iglob(os.path.join(dir_path, '*.txt')):
+                    if filepath.lower().endswith("classes.txt"):
+                        continue
+                    with open(filepath, 'r') as file:
+                        lines = file.readlines()
+                    modified = False
+                    updated_lines = []
+                    for line in lines:
+                        parts = line.strip().split()
+                        if parts:
+                            parts[0] = str(new_id)
+                            modified = True
+                        updated_lines.append(" ".join(parts) + "\n")
+                    if modified:
+                        with open(filepath, 'w') as file:
+                            file.writelines(updated_lines)
+
+
+            if unmatched:
+                unmatched_path = os.path.join(src, "unmatched_folders.txt")
+                with open(unmatched_path, "w") as uf:
+                    uf.write("\n".join(unmatched))
+                self.log(f"⚠️ Unmatched brand names saved to: {unmatched_path}")
+
+
+            self.log(f"✅ Processed {len(all_dirs) - len(unmatched)} folders successfully.")
+            QMessageBox.information(self, "Success", "Label sync complete!")
+        except Exception as e:
+            self.log(f"❌ Error during Label adjustment step: {str(e)}")
+
+
+    def run_yolo_cropping(self):
+        src = self.src_entry.text().strip()
+        dest = self.dest_entry.text().strip()
+
+
+        if not os.path.exists(self.detected_model):
+            QMessageBox.critical(self, "Error", f"Model file '{self.detected_model}' not found in the script folder!")
+            return
+        if not src or not dest:
+            QMessageBox.critical(self, "Error", "Source and Destination paths are required!")
+            return
+        try:
+            user_limit = int(self.crop_limit_entry.text().strip())
+        except ValueError:
+            user_limit = 0
+
+
+        self.log(f"▶ Initializing local YOLOv8 engine: {self.detected_model}...")
+        try:
+            model = _get_yolo()(self.detected_model)
+            input_root, output_root = Path(src), Path(dest)
+            brand_dirs = [d for d in input_root.iterdir() if d.is_dir()]
+            image_extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tiff')
+            
+            for brand_dir in brand_dirs:
+                brand_name = brand_dir.name
+                image_paths = [p for p in brand_dir.iterdir() if p.suffix.lower() in image_extensions]
+                if not image_paths:
+                    continue
+                
+                total_found = len(image_paths)
+                if user_limit > 0 and total_found > user_limit:
+                    image_paths = image_paths[:user_limit]
+                    self.log(f"📂 Brand '{brand_name}': Limit set to {user_limit} (Found {total_found}).")
+                else:
+                    self.log(f"📂 Brand '{brand_name}': Limit is 'All' (Found {total_found}).")
+
+
+                dest_brand_dir = output_root / brand_name
+                dest_brand_dir.mkdir(parents=True, exist_ok=True)
+                
+                for img_path in image_paths:
+                    img = cv2.imread(str(img_path))
+                    if img is None:
+                        continue
+                    results = model.predict(source=img, conf=0.35, verbose=False)
+                    result = results[0]
+                    if result.boxes is None or len(result.boxes) == 0:
+                        continue
+                        
+                    for i, box in enumerate(result.boxes):
+                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                        class_id = int(box.cls[0].item())
+                        class_name = model.names[class_id]
+                        x1, y1 = max(0, x1), max(0, y1)
+                        x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
+                        
+                        cropped_img = img[y1:y2, x1:x2]
+                        if cropped_img.size == 0:
+                            continue
+                        crop_filename = f"{img_path.stem}crop{class_name}_{i}.png"
+                        cv2.imwrite(str(dest_brand_dir / crop_filename), cropped_img)
+                        
+            self.log("✅ Custom limit cropping phase ended!")
+            QMessageBox.information(self, "Success", "Batch Cropping operation complete!")
+        except Exception as e:
+            self.log(f"❌ Error during YOLO processing: {str(e)}")
+
+
+    def run_folder_transfer(self):
+        src = self.src_entry.text().strip()
+        dest = self.dest_entry.text().strip()
+        mode = "move" if self.radio_move.isChecked() else "copy"
+
+
+        if not src or not dest:
+            QMessageBox.critical(self, "Error", "Step 5 requires both Input (Source) and Output (Destination) paths!")
+            return
+
+
+        raw_text = self.brand_text_area.toPlainText().strip()
+        if not raw_text:
+            QMessageBox.critical(self, "Error", "Please paste or type at least one brand name in the Text box area!")
+            return
+
+
+        brands_to_process = [line.strip() for line in raw_text.split("\n") if line.strip()]
+        self.log(f"▶ Starting requested folder operations [{mode.upper()} mode] for {len(brands_to_process)} brand names...")
+
+
+        os.makedirs(dest, exist_ok=True)
+        success_count = 0
+        skip_count = 0
+
+
+        for brand in brands_to_process:
+            src_path = os.path.join(src, brand)
+            dest_path = os.path.join(dest, brand)
+
+
+            if os.path.exists(src_path) and os.path.isdir(src_path):
+                try:
+                    if os.path.exists(dest_path):
+                        self.log(f"⚠️ Destination already has folder '{brand}', skipping to protect override conflict...")
+                        skip_count += 1
+                        continue
+
+
+                    if mode == "move":
+                        shutil.move(src_path, dest_path)
+                        self.log(f"🚚 Moved folder successfully: '{brand}'")
+                    else:
+                        shutil.copytree(src_path, dest_path)
+                        self.log(f"📋 Copied folder successfully: '{brand}'")
+                    
+                    success_count += 1
+                except Exception as e:
+                    self.log(f"❌ Error processing folder transfer for '{brand}': {str(e)}")
+            else:
+                self.log(f"🔎 Folder '{brand}' was not found in the selected Input directory path.")
+                skip_count += 1
+
+
+        self.log(f"✅ Transfer completed. Processed: {success_count} | Skipped/Not Found: {skip_count}")
+        QMessageBox.information(self, "Success", f"Folder operation complete!\nProcessed: {success_count}\nSkipped: {skip_count}")
+
+
+
+
+# ==============================================================================
+# PART 2: CORE ANNOTATION INTERACTION CLASSES (Originally main_3.py)
+# ==============================================================================
+class AnnotationWidget(QWidget):
+    annotationChanged = pyqtSignal(str, list)
+    
+    def __init__(self, image_path, target_size=400, parent=None):
+        super().__init__(parent)
+        self.image_path = image_path
+        self.target_size = target_size
+        self.annotations = []
+        self.selected = False
+        
+        self.qpixmap = None
+        self.cached_pixmap = None
+        self.last_size = QSize()
+        
+        self.load_image()
+        self.load_annotations()
+        self.is_dirty = False
+        
+        self.setFixedSize(self.target_size, self.target_size)
+        self.setStyleSheet("border: 1px solid #334155; border-radius: 8px;")
+        self.setCursor(Qt.PointingHandCursor)
+        
+    def load_image(self):
+        try:
+            reader = QImageReader(self.image_path)
+            reader.setAutoTransform(True)
+            orig_size = reader.size()
+            self.image_width = orig_size.width()
+            self.image_height = orig_size.height()
+            
+            if self.image_width <= 0 or self.image_height <= 0:
+                return
+
+
+            max_dim = max(200, int(self.target_size * 1.5))
+            if self.image_width > max_dim or self.image_height > max_dim:
+                ratio = min(max_dim / self.image_width, max_dim / self.image_height)
+                load_size = QSize(int(self.image_width * ratio), int(self.image_height * ratio))
+                reader.setScaledSize(load_size)
+            
+            qimage = reader.read()
+            if qimage.isNull():
+                return
+            
+            self.qpixmap = QPixmap.fromImage(qimage)
+            self.cached_pixmap = None
+        except Exception as e:
+            print(f"Error loading image {self.image_path}: {e}")
+    
+    def load_annotations(self):
+        txt_path = os.path.splitext(self.image_path)[0] + '.txt'
+        self.annotations = []
+        
+        if os.path.exists(txt_path):
+            try:
+                with open(txt_path, 'r') as f:
+                    for line in f:
+                        parts = line.strip().split()
+                        if len(parts) >= 5:
+                            cls = parts[0]
+                            x_center = float(parts[1])
+                            y_center = float(parts[2])
+                            width = float(parts[3])
+                            height = float(parts[4])
+                            
+                            x1 = (x_center - width/2) * self.image_width
+                            y1 = (y_center - height/2) * self.image_height
+                            x2 = (x_center + width/2) * self.image_width
+                            y2 = (y_center + height/2) * self.image_height
+                            
+                            self.annotations.append({
+                                'class': cls,
+                                'x1': x1, 'y1': y1,
+                                'x2': x2, 'y2': y2
+                            })
+                self.is_dirty = False
+            except Exception as e:
+                print(f"Error loading annotations for {self.image_path}: {e}")
+        else:
+            self.is_dirty = False
+    
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if hasattr(self, 'image_path') and self.parent():
+                main_window = self.window()
+                if hasattr(main_window, 'annotation_widgets') and main_window.annotation_widgets:
+                    widgets_list = main_window.annotation_widgets
+                    curr_idx = widgets_list.index(self)
+                    dialog = ImagePreviewDialog(widgets_list, curr_idx, main_window)
+                    dialog.exec_()
+        super().mouseDoubleClickEvent(event)
+
+
+    def save_annotations(self):
+        if not self.is_dirty:
+            return False
+        txt_path = os.path.splitext(self.image_path)[0] + '.txt'
+        if not self.annotations:
+            if os.path.exists(txt_path):
+                try:
+                    os.remove(txt_path)
+                    self.is_dirty = False
+                    owner = self.window()
+                    if hasattr(owner, "review_previews"):
+                        owner.review_previews.pop(_path_key(self.image_path), None)
+                    return True
+                except: return False
+            owner = self.window()
+            if hasattr(owner, "review_previews"):
+                owner.review_previews.pop(_path_key(self.image_path), None)
+            return False
+        try:
+            with open(txt_path, 'w') as f:
+                for ann in self.annotations:
+                    x_center = ((ann['x1'] + ann['x2']) / 2) / self.image_width
+                    y_center = ((ann['y1'] + ann['y2']) / 2) / self.image_height
+                    width = (ann['x2'] - ann['x1']) / self.image_width
+                    height = (ann['y2'] - ann['y1']) / self.image_height
+                    f.write(f"{ann['class']} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}\n")
+            self.is_dirty = False
+            owner = self.window()
+            if hasattr(owner, "review_previews"):
+                owner.review_previews.pop(_path_key(self.image_path), None)
+            return True
+        except Exception as e:
+            print(f"Error saving: {e}")
+            return False
+    
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        if self.selected:
+            painter.fillRect(self.rect(), QColor(224, 231, 255))
+        else:
+            painter.fillRect(self.rect(), QColor(255, 255, 255))
+        
+        if self.qpixmap and not self.qpixmap.isNull():
+            if self.cached_pixmap is None or self.size() != self.last_size:
+                self.last_size = self.size()
+                self.cached_pixmap = self.qpixmap.scaled(
+                    self.width() - 4, self.height() - 4,
+                    Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+            x = (self.width() - self.cached_pixmap.width()) // 2
+            y = (self.height() - self.cached_pixmap.height()) // 2
+            painter.drawPixmap(x, y, self.cached_pixmap)
+            self.draw_annotations(painter, x, y, self.cached_pixmap.width(), self.cached_pixmap.height())
+        
+        filename = os.path.basename(self.image_path)
+        painter.setPen(QColor(30, 41, 59))
+        painter.setFont(QFont('Segoe UI', 8, QFont.Bold))
+        painter.drawText(5, 15, filename[:20] + ("..." if len(filename) > 20 else ""))
+        
+        if self.selected:
+            painter.setPen(QPen(QColor(79, 70, 229), 3))
+        else:
+            painter.setPen(QPen(QColor(203, 213, 225), 1))
+        painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
+    
+    def draw_annotations(self, painter, offset_x, offset_y, scaled_width, scaled_height):
+        for ann in self.annotations:
+            scale_x = scaled_width / self.image_width
+            scale_y = scaled_height / self.image_height
+            x1 = ann['x1'] * scale_x + offset_x
+            y1 = ann['y1'] * scale_y + offset_y
+            x2 = ann['x2'] * scale_x + offset_x
+            y2 = ann['y2'] * scale_y + offset_y
+            painter.setPen(QPen(QColor(0, 255, 0), 2))
+            painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
+            
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.selected = not self.selected
+            self.update()
+            self.annotationChanged.emit(self.image_path, self.annotations)
+        super().mousePressEvent(event)
+
+
+    def clear_annotations(self):
+        self.annotations = []
+        self.is_dirty = True
+        self.update()
+
+
+
+
+class ImagePreviewDialog(QDialog):
+    MAX_WIDTH = 1200
+    MAX_HEIGHT = 800
+
+
+    def __init__(self, widgets_list, current_index, parent=None):
+        super().__init__(parent)
+        self.widgets_list = widgets_list
+        self.current_index = current_index
+        self.setFixedSize(self.MAX_WIDTH + 20, self.MAX_HEIGHT + 130)
+
+
+        self.mode = "MOVE"
+        self.selected_idx = -1
+        self.drawing = False
+        self.start_pos = None
+        self.current_rect = None
+        self.handle_size = 12
+        self.active_handle = None
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(5)
+        
+        button_layout = QHBoxLayout()
+        self.btn_prev = QPushButton("◀ Prev Image (A)")
+        self.btn_prev.clicked.connect(self.prev_image)
+        button_layout.addWidget(self.btn_prev)
+        
+        self.btn_next = QPushButton("Next Image ▶ (D)")
+        self.btn_next.clicked.connect(self.next_image)
+        button_layout.addWidget(self.btn_next)
+        
+        button_layout.addSpacing(15)
+        self.btn_add = QPushButton("➕ Add Annotation (X)")
+        self.btn_add.clicked.connect(self.set_add_mode)
+        button_layout.addWidget(self.btn_add)
+        
+        self.btn_crop = QPushButton("✂️ Crop Image (C)")
+        self.btn_crop.clicked.connect(self.set_crop_mode)
+        button_layout.addWidget(self.btn_crop)
+        
+        button_layout.addStretch()
+        self.btn_save = QPushButton("💾 Save & Exit (S)")
+        self.btn_save.clicked.connect(self.save_and_close)
+        self.btn_save.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 5px;")
+        button_layout.addWidget(self.btn_save)
+        
+        self.btn_cancel = QPushButton("❌ Cancel (Esc)")
+        self.btn_cancel.clicked.connect(self.reject)
+        button_layout.addWidget(self.btn_cancel)
+        layout.addLayout(button_layout)
+
+
+        self.info_label = QLabel("Click a box to select/move | A/D to Navigate | S to Save")
+        self.info_label.setAlignment(Qt.AlignCenter)
+        self.info_label.setStyleSheet("color: blue; font-weight: bold;")
+        layout.addWidget(self.info_label)
+
+
+        self.image_label = QLabel(self)
+        self.image_label.setFixedSize(self.MAX_WIDTH, self.MAX_HEIGHT)
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setMouseTracking(True)
+        self.image_label.setStyleSheet("background-color: #eee; border: 1px solid #ccc;")
+        layout.addWidget(self.image_label, 0, Qt.AlignCenter)
+        
+        self.scaled_width = 0
+        self.scaled_height = 0
+        self.offset_x = 0
+        self.offset_y = 0
+        
+        self.load_image_context(self.current_index)
+
+
+    def load_image_context(self, index):
+        self.current_index = index
+        self.parent_widget = self.widgets_list[self.current_index]
+        self.image_path = self.parent_widget.image_path
+        
+        self.setWindowTitle(f"Edit [{self.current_index + 1}/{len(self.widgets_list)}] - {os.path.basename(self.image_path)}")
+        
+        reader = QImageReader(self.image_path)
+        reader.setAutoTransform(True)
+        self.image_width = self.parent_widget.image_width
+        self.image_height = self.parent_widget.image_height
+        
+        if self.image_width > self.MAX_WIDTH or self.image_height > self.MAX_HEIGHT:
+            ratio = min(self.MAX_WIDTH / self.image_width, self.MAX_HEIGHT / self.image_height)
+            reader.setScaledSize(QSize(int(self.image_width * ratio), int(self.image_height * ratio)))
+        
+        hr_image = reader.read()
+        self.original_pixmap = QPixmap.fromImage(hr_image) if not hr_image.isNull() else self.parent_widget.qpixmap
+        self.annotations = [ann.copy() for ann in self.parent_widget.annotations]
+        
+        self.selected_idx = -1
+        self.drawing = False
+        self.current_rect = None
+        self.active_handle = None
+        self.mode = "MOVE"
+        self.info_label.setText(f"Loaded: {os.path.basename(self.image_path)} | Mode: MOVE")
+        
+        self.btn_prev.setEnabled(self.current_index > 0)
+        self.btn_next.setEnabled(self.current_index < len(self.widgets_list) - 1)
+        self.update_display()
+
+
+    def save_current_context_changes(self):
+        if self.parent_widget:
+            self.parent_widget.annotations = self.annotations
+            self.parent_widget.is_dirty = True
+            self.parent_widget.save_annotations()
+            self.parent_widget.update()
+
+
+    def next_image(self):
+        if self.current_index < len(self.widgets_list) - 1:
+            self.save_current_context_changes()
+            self.load_image_context(self.current_index + 1)
+
+
+    def prev_image(self):
+        if self.current_index > 0:
+            self.save_current_context_changes()
+            self.load_image_context(self.current_index - 1)
+
+
+    def set_add_mode(self):
+        self.mode = "ADD"
+        self.selected_idx = -1
+        self.info_label.setText("MODE: ADD - Drag mouse to create a new box")
+        self.update_display()
+
+
+    def set_crop_mode(self):
+        self.mode = "CROP"
+        self.selected_idx = -1
+        self.info_label.setText("MODE: CROP - Draw/Select area, then press SAVE to crop")
+        self.update_display()
+
+
+    def update_display(self):
+        if self.original_pixmap.isNull(): return
+        scaled = self.original_pixmap.scaled(self.MAX_WIDTH, self.MAX_HEIGHT, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        
+        self.scaled_width = scaled.width()
+        self.scaled_height = scaled.height()
+        self.offset_x = (self.MAX_WIDTH - self.scaled_width) // 2
+        self.offset_y = (self.MAX_HEIGHT - self.scaled_height) // 2
+
+
+        canvas = QPixmap(self.MAX_WIDTH, self.MAX_HEIGHT)
+        canvas.fill(QColor(240, 240, 240))
+        
+        painter = QPainter(canvas)
+        painter.drawPixmap(self.offset_x, self.offset_y, scaled)
+        
+        scale_x = self.scaled_width / self.image_width
+        scale_y = self.scaled_height / self.image_height
+        
+        for i, ann in enumerate(self.annotations):
+            x1 = ann['x1'] * scale_x + self.offset_x
+            y1 = ann['y1'] * scale_y + self.offset_y
+            x2 = ann['x2'] * scale_x + self.offset_x
+            y2 = ann['y2'] * scale_y + self.offset_y
+            
+            if i == self.selected_idx:
+                painter.setPen(QPen(QColor(255, 0, 0), 3))
+            else:
+                color = QColor(255, 165, 0) if self.mode == "CROP" else QColor(0, 255, 0)
+                painter.setPen(QPen(color, 2))
+            painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
+            
+            if i == self.selected_idx:
+                painter.setBrush(QColor(255, 255, 255))
+                painter.setPen(QPen(QColor(255, 0, 0), 1))
+                for pt in [QPoint(int(x1), int(y1)), QPoint(int(x2), int(y1)), QPoint(int(x1), int(y2)), QPoint(int(x2), int(y2))]:
+                    painter.drawRect(pt.x() - self.handle_size//2, pt.y() - self.handle_size//2, self.handle_size, self.handle_size)
+                painter.setBrush(Qt.NoBrush)
+            
+        if self.current_rect:
+            painter.setPen(QPen(QColor(0, 0, 255), 2, Qt.DashLine))
+            painter.drawRect(self.current_rect)
+        painter.end()
+        self.image_label.setPixmap(canvas)
+
+
+    def map_to_image(self, x, y):
+        img_x = (x - self.offset_x) * (self.image_width / self.scaled_width)
+        img_y = (y - self.offset_y) * (self.image_height / self.scaled_height)
+        return max(0, min(img_x, self.image_width)), max(0, min(img_y, self.image_height))
+
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_S: self.save_and_close()
+        elif event.key() == Qt.Key_D: self.next_image()
+        elif event.key() == Qt.Key_A: self.prev_image()
+        elif event.key() == Qt.Key_X: self.set_add_mode()
+        elif event.key() == Qt.Key_C: self.set_crop_mode()
+        elif event.key() in [Qt.Key_Delete, Qt.Key_Backspace]:
+            if self.selected_idx != -1:
+                self.annotations.pop(self.selected_idx)
+                self.selected_idx = -1
+                self.update_display()
+        elif event.key() == Qt.Key_Escape: self.reject()
+
+
+    def get_handle_at(self, label_pos):
+        if self.selected_idx == -1: return None
+        scale_x = self.scaled_width / self.image_width
+        scale_y = self.scaled_height / self.image_height
+        ann = self.annotations[self.selected_idx]
+        x1, y1 = ann['x1'] * scale_x + self.offset_x, ann['y1'] * scale_y + self.offset_y
+        x2, y2 = ann['x2'] * scale_x + self.offset_x, ann['y2'] * scale_y + self.offset_y
+        
+        pts = {"TL": (x1, y1), "TR": (x2, y1), "BL": (x1, y2), "BR": (x2, y2)}
+        for name, (hx, hy) in pts.items():
+            if QRect(int(hx-self.handle_size), int(hy-self.handle_size), self.handle_size * 2, self.handle_size * 2).contains(label_pos):
+                return name
+        return None
+
+
+    def get_box_at(self, label_pos):
+        scale_x = self.scaled_width / self.image_width
+        scale_y = self.scaled_height / self.image_height
+        for i in range(len(self.annotations) - 1, -1, -1):
+            ann = self.annotations[i]
+            x1, y1 = ann['x1'] * scale_x + self.offset_x, ann['y1'] * scale_y + self.offset_y
+            x2, y2 = ann['x2'] * scale_x + self.offset_x, ann['y2'] * scale_y + self.offset_y
+            if QRect(int(x1-5), int(y1-5), int(x2-x1+10), int(y2-y1+10)).contains(label_pos):
+                return i
+        return -1
+
+
+    def mousePressEvent(self, event):
+        pos = event.pos()
+        label_pos = self.image_label.mapFrom(self, pos)
+        
+        handle = self.get_handle_at(label_pos)
+        if handle:
+            self.active_handle = handle
+            self.drawing = True
+            self.start_pos = label_pos
+            self.update_display()
+            return
+
+
+        box_hit = self.get_box_at(label_pos)
+        if box_hit != -1:
+            self.selected_idx = box_hit
+            self.drawing = True
+            self.start_pos = label_pos
+            self.active_handle = None
+            self.update_display()
+            return
+
+
+        if self.mode in ["ADD", "CROP"]:
+            self.drawing = True
+            self.start_pos = label_pos
+            self.current_rect = QRect(label_pos, QSize(0, 0))
+            self.selected_idx = -1
+        else:
+            self.selected_idx = -1
+        self.update_display()
+
+
+    def mouseMoveEvent(self, event):
+        pos = event.pos()
+        label_pos = self.image_label.mapFrom(self, pos)
+        
+        if not self.drawing:
+            if self.get_handle_at(label_pos): self.image_label.setCursor(Qt.SizeAllCursor)
+            elif self.get_box_at(label_pos) != -1: self.image_label.setCursor(Qt.OpenHandCursor)
+            elif self.mode in ["ADD", "CROP"]: self.image_label.setCursor(Qt.CrossCursor)
+            else: self.image_label.setCursor(Qt.ArrowCursor)
+
+
+        if not self.drawing: return
+        
+        if self.current_rect is not None:
+            cx = max(self.offset_x, min(label_pos.x(), self.offset_x + self.scaled_width))
+            cy = max(self.offset_y, min(label_pos.y(), self.offset_y + self.scaled_height))
+            self.current_rect = QRect(self.start_pos, QPoint(cx, cy)).normalized()
+        elif self.selected_idx != -1:
+            img_x, img_y = self.map_to_image(label_pos.x(), label_pos.y())
+            ann = self.annotations[self.selected_idx]
+            
+            if self.active_handle:
+                if "T" in self.active_handle: ann['y1'] = img_y
+                if "B" in self.active_handle: ann['y2'] = img_y
+                if "L" in self.active_handle: ann['x1'] = img_x
+                if "R" in self.active_handle: ann['x2'] = img_x
+            else:
+                dx = (label_pos.x() - self.start_pos.x()) * (self.image_width / self.scaled_width)
+                dy = (label_pos.y() - self.start_pos.y()) * (self.image_height / self.scaled_height)
+                
+                if ann['x1'] + dx < 0: dx = -ann['x1']
+                if ann['x2'] + dx > self.image_width: dx = self.image_width - ann['x2']
+                if ann['y1'] + dy < 0: dy = -ann['y1']
+                if ann['y2'] + dy > self.image_height: dy = self.image_height - ann['y2']
+                
+                ann['x1'] += dx; ann['x2'] += dx
+                ann['y1'] += dy; ann['y2'] += dy
+                self.start_pos = label_pos
+        self.update_display()
+
+
+    def mouseReleaseEvent(self, event):
+        if self.drawing:
+            if self.current_rect is not None:
+                if self.current_rect.width() > 5:
+                    x1, y1 = self.map_to_image(self.current_rect.x(), self.current_rect.y())
+                    x2, y2 = self.map_to_image(self.current_rect.x() + self.current_rect.width(), self.current_rect.y() + self.current_rect.height())
+                    new_ann = {'class':'0', 'x1':x1, 'y1':y1, 'x2':x2, 'y2':y2}
+                    if self.mode == "CROP": self.annotations = [new_ann]
+                    else: self.annotations.append(new_ann)
+                    self.selected_idx = len(self.annotations) - 1
+                    if self.mode == "ADD": self.mode = "MOVE"
+            
+            if self.selected_idx != -1 and self.selected_idx < len(self.annotations):
+                ann = self.annotations[self.selected_idx]
+                if ann['x1'] > ann['x2']: ann['x1'], ann['x2'] = ann['x2'], ann['x1']
+                if ann['y1'] > ann['y2']: ann['y1'], ann['y2'] = ann['y2'], ann['y1']
+            
+            self.drawing = False
+            self.active_handle = None
+            self.current_rect = None
+            self.update_display()
+
+
+    def save_and_close(self):
+        if self.mode == "CROP":
+            if self.selected_idx != -1: self.perform_crop()
+            else: QMessageBox.warning(self, "No Crop Area", "Please draw or select a crop area first.")
+        else:
+            self.save_current_context_changes()
+            self.accept()
+
+
+    def perform_crop(self):
+        ann = self.annotations[self.selected_idx]
+        try:
+            reader = QImageReader(self.image_path)
+            reader.setAutoTransform(True)
+            full_img = reader.read()
+            if full_img.isNull(): raise Exception("Load failed")
+
+
+            x, y = int(max(0, ann['x1'])), int(max(0, ann['y1']))
+            w = int(min(full_img.width() - x, ann['x2'] - ann['x1']))
+            h = int(min(full_img.height() - y, ann['y2'] - ann['y1']))
+            
+            cropped = full_img.copy(x, y, w, h)
+            if cropped.save(self.image_path, quality=95):
+                txt_path = os.path.splitext(self.image_path)[0] + ".txt"
+                if os.path.exists(txt_path):
+                    try: os.remove(txt_path)
+                    except: pass
+                
+                if self.parent_widget:
+                    self.parent_widget.load_image()
+                    self.parent_widget.load_annotations()
+                    self.parent_widget.update()
+                
+                self.original_pixmap = QPixmap.fromImage(cropped)
+                self.image_width = cropped.width()
+                self.image_height = cropped.height()
+                self.annotations = []
+                self.selected_idx = -1
+                self.set_add_mode()
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Crop failed: {e}")
+
+
+
+
+class ModelAccuracyDialog(QDialog):
+    """Model accuracy view embedded in the same desktop annotation tool."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Model Accuracy · Prediction Review")
+        self.resize(1000, 650)
+        layout = QVBoxLayout(self)
+        title = QLabel("Model Accuracy")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+        hint = QLabel("Load a prediction CSV. Verified Ground Truth columns are preferred; folder labels are marked provisional.")
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
+
+        controls = QHBoxLayout()
+        self.path_entry = QLineEdit()
+        self.path_entry.setPlaceholderText("Select all_model_predictions.csv")
+        controls.addWidget(self.path_entry, 1)
+        browse = QPushButton("Browse CSV")
+        browse.clicked.connect(self.browse_csv)
+        controls.addWidget(browse)
+        load = QPushButton("Calculate Accuracy")
+        load.setProperty("role", "primary")
+        load.clicked.connect(self.load_csv)
+        controls.addWidget(load)
+        layout.addLayout(controls)
+
+        self.summary = QLabel("No prediction file loaded")
+        self.summary.setObjectName("sectionTitle")
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Image", "Actual", "Predicted", "Status"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        layout.addWidget(self.table, 1)
+
+    def browse_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Prediction CSV", "", "CSV Files (*.csv)")
+        if path:
+            self.path_entry.setText(path)
+            self.load_csv()
+
+    def load_csv(self):
+        raw_path = self.path_entry.text().strip()
+        if not raw_path or not Path(raw_path).is_file():
+            QMessageBox.warning(self, "Prediction CSV", "Please select a valid prediction CSV file.")
+            return
+        try:
+            result = calculate_prediction_csv_accuracy(raw_path)
+        except (OSError, ValueError, UnicodeError) as error:
+            QMessageBox.critical(self, "Accuracy Error", str(error))
+            return
+        self.summary.setText(
+            f"Total: {result['total']}  ·  Correct: {result['correct']}  ·  "
+            f"Incorrect: {result['incorrect']}  ·  Accuracy: {result['accuracy']:.2f}%  ·  "
+            f"Detected: {result['detected']}  ·  Detected Accuracy: {result['detected_accuracy']:.2f}%  ·  "
+            f"GT: {result['ground_truth_source']}"
+        )
+        self.table.setRowCount(len(result["rows"]))
+        for index, row in enumerate(result["rows"]):
+            values = [row["image"], row["actual"], row["predicted"], "Correct" if row["correct"] else "Incorrect"]
+            for column, value in enumerate(values):
+                self.table.setItem(index, column, QTableWidgetItem(str(value)))
+
+
+class AnnotationTool(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("YOLO Annotation Tool - Grid View")
+        self.setStyleSheet(APP_STYLE)
+        self.image_dir = ""
+        self.image_paths = []
+        self.annotation_widgets = []
+        self.loading_session_id = 0
+        self.current_brand_index = -1
+        self.brand_folders = []
+        self.review_previews = {}
+        self.batch_worker = None
+        self.last_auto_manifest = None
+        
+        self.setMinimumSize(1100, 700)
+        self.resize(1500, 940)
+        self.setup_ui()
+        if DEFAULT_DATASET_PATH.is_dir():
+            self._load_main_directory(DEFAULT_DATASET_PATH)
+    
+    def setup_ui(self):
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(14, 12, 14, 10)
+        main_layout.setSpacing(10)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabPosition(QTabWidget.North)
+        main_layout.addWidget(self.tabs, 1)
+
+        annotation_page = QWidget()
+        annotation_layout = QVBoxLayout(annotation_page)
+        annotation_layout.setContentsMargins(0, 8, 0, 0)
+        annotation_layout.setSpacing(10)
+        
+        toolbar = self.create_toolbar()
+        annotation_layout.addLayout(toolbar)
+        
+        self.grid_scroll = QScrollArea()
+        self.grid_scroll.setWidgetResizable(True)
+        self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.grid_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.grid_scroll.setFrameShape(QFrame.NoFrame)
+        
+        self.grid_widget = QWidget()
+        self.grid_layout = QGridLayout(self.grid_widget)
+        self.grid_layout.setSpacing(12)
+        self.grid_layout.setContentsMargins(10, 10, 10, 10)
+        self.grid_scroll.setWidget(self.grid_widget)
+        annotation_layout.addWidget(self.grid_scroll, 1)
+        
+        self.nav_toolbar = QHBoxLayout()
+        self.setup_navigation_toolbar()
+        annotation_layout.addLayout(self.nav_toolbar)
+
+        self.tabs.addTab(annotation_page, "🖊 Annotation Workspace")
+        self.accuracy_view = ModelAccuracyDialog(self)
+        self.accuracy_view.setWindowFlags(Qt.Widget)
+        self.tabs.addTab(self.accuracy_view, "📊 Model Accuracy")
+        
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("Ready · Open a folder to begin annotating")
+        
+    def create_toolbar(self):
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(7)
+        
+        # --- MERGED UTILITY CONTROL BUTTON ---
+        self.open_pipeline_btn = QPushButton("🚀 Open Dataset Automation Pipeline")
+        self.open_pipeline_btn.setProperty("role", "primary")
+        self.open_pipeline_btn.clicked.connect(self.open_pipeline_dialog)
+        toolbar.addWidget(self.open_pipeline_btn)
+        
+        self.open_brand_btn = QPushButton("📁 Open Brand Folder")
+        self.open_brand_btn.clicked.connect(self.open_brand_directory)
+        toolbar.addWidget(self.open_brand_btn)
+        
+        self.open_main_btn = QPushButton("📂 Open Main Folder (Multi-Brand)")
+        self.open_main_btn.clicked.connect(self.open_main_directory)
+        toolbar.addWidget(self.open_main_btn)
+
+        self.accuracy_btn = QPushButton("📊 Model Accuracy")
+        self.accuracy_btn.setProperty("role", "primary")
+        self.accuracy_btn.setToolTip("Review model predictions and calculate accuracy in this same tool")
+        self.accuracy_btn.clicked.connect(self.open_accuracy_dialog)
+        toolbar.addWidget(self.accuracy_btn)
+        
+        self.save_btn = QPushButton("💾 Save All")
+        self.save_btn.setProperty("role", "success")
+        self.save_btn.clicked.connect(self.save_all_annotations)
+        toolbar.addWidget(self.save_btn)
+
+
+        self.annotate_all_btn = QPushButton("✨ Annotate for All")
+        self.annotate_all_btn.setToolTip(
+            "Transfer all manually drawn reference boxes to the remaining "
+            "brand images using visual alignment and scale-aware matching."
+        )
+        self.annotate_all_btn.clicked.connect(self.annotate_for_all)
+        self.annotate_all_btn.setProperty("role", "success")
+        toolbar.addWidget(self.annotate_all_btn)
+
+
+        self.undo_auto_btn = QPushButton("Undo Last Auto Annotation")
+        self.undo_auto_btn.setEnabled(False)
+        self.undo_auto_btn.clicked.connect(self.undo_last_auto_annotation)
+        toolbar.addWidget(self.undo_auto_btn)
+        
+        self.clear_btn = QPushButton("🗑️ Clear All")
+        self.clear_btn.setProperty("role", "danger")
+        self.clear_btn.clicked.connect(self.clear_all_annotations)
+        toolbar.addWidget(self.clear_btn)
+        
+        self.select_all_btn = QPushButton("✅ Select All")
+        self.select_all_btn.clicked.connect(self.select_all_images)
+        self.select_all_btn.setShortcut(QKeySequence.SelectAll)
+        toolbar.addWidget(self.select_all_btn)
+
+
+        self.deselect_all_btn = QPushButton("🔲 Deselect All")
+        self.deselect_all_btn.clicked.connect(self.deselect_all_images)
+        toolbar.addWidget(self.deselect_all_btn)
+        
+        toolbar.addWidget(QLabel("Grid:"))
+        self.grid_combo = QComboBox()
+        self.grid_combo.addItems(["3x3", "4x4", "5x5", "6x6", "7x7", "8x8", "9x9", "10x10"])
+        self.grid_combo.setCurrentText("6x6")
+        self.grid_combo.currentTextChanged.connect(self.update_grid)
+        self.grid_combo.setToolTip("Choose how many image cards are visible per row")
+        toolbar.addWidget(self.grid_combo)
+        
+        self.brand_label = QLabel("Class: Brands")
+        toolbar.addWidget(self.brand_label)
+        self.brand_combo = QComboBox()
+        self.brand_combo.setEditable(True)
+        self.brand_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.brand_combo.completer().setCompletionMode(QCompleter.PopupCompletion)
+        self.brand_combo.completer().setCaseSensitivity(Qt.CaseInsensitive)
+        self.brand_combo.setMinimumWidth(250)
+        self.brand_combo.setToolTip("Jump directly to a brand folder")
+        self.brand_combo.currentIndexChanged.connect(self.on_brand_combo_changed)
+        toolbar.addWidget(self.brand_combo)
+        
+        self.brand_label.hide()
+        self.brand_combo.hide()
+        toolbar.addStretch()
+        
+        self.image_count_label = QLabel("Images: 0")
+        self.image_count_label.setObjectName("muted")
+        toolbar.addWidget(self.image_count_label)
+        
+        self.delete_labels_btn = QPushButton("❌ Delete Labels (Del)")
+        self.delete_labels_btn.clicked.connect(self.delete_selected_labels)
+        self.delete_labels_btn.setShortcut(QKeySequence.Delete)
+        toolbar.addWidget(self.delete_labels_btn)
+
+
+        self.delete_small_labels_btn = QPushButton("🧹 Delete Labels (≤9KB)")
+        self.delete_small_labels_btn.clicked.connect(self.delete_labels_small_images)
+        toolbar.addWidget(self.delete_small_labels_btn)
+
+
+        return toolbar
+
+
+    def open_pipeline_dialog(self):
+        """Displays the execution dashboard view natively inside the main PyQt thread."""
+        dialog = PipelineControlDialog(self)
+        dialog.exec_()
+
+    def open_accuracy_dialog(self):
+        """Switch to the integrated model accuracy workspace."""
+        self.tabs.setCurrentWidget(self.accuracy_view)
+    
+    def setup_navigation_toolbar(self):
+        self.nav_toolbar.setContentsMargins(0, 0, 0, 0)
+        self.hide_navigation_toolbar()
+        
+        self.prev_brand_btn = QPushButton("◀ Previous Brand")
+        self.prev_brand_btn.clicked.connect(self.previous_brand)
+        self.nav_toolbar.addWidget(self.prev_brand_btn)
+        self.nav_toolbar.addStretch()
+        
+        self.current_brand_label = QLabel("Current Brand: None")
+        self.current_brand_label.setAlignment(Qt.AlignCenter)
+        self.nav_toolbar.addWidget(self.current_brand_label)
+        self.nav_toolbar.addStretch()
+        
+        self.next_brand_btn = QPushButton("Next Brand ▶")
+        self.next_brand_btn.clicked.connect(self.next_brand)
+        self.nav_toolbar.addWidget(self.next_brand_btn)
+    
+    def on_brand_combo_changed(self, index):
+        if index >= 0 and index < len(self.brand_folders) and index != self.current_brand_index:
+            self.save_all_annotations()
+            self.current_brand_index = index
+            self.load_current_brand()
+
+
+    def show_navigation_toolbar(self):
+        self.nav_toolbar.setContentsMargins(5, 5, 5, 5)
+        for i in range(self.nav_toolbar.count()):
+            widget = self.nav_toolbar.itemAt(i).widget()
+            if widget: widget.show()
+    
+    def hide_navigation_toolbar(self):
+        self.nav_toolbar.setContentsMargins(0, 0, 0, 0)
+        for i in range(self.nav_toolbar.count()):
+            widget = self.nav_toolbar.itemAt(i).widget()
+            if widget: widget.hide()
+    
+    def open_brand_directory(self):
+        start_path = str(
+            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH.is_dir()
+            else (self.image_dir or Path.home())
+        )
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "Select Brand Folder", start_path
+        )
+        if dir_path:
+            self.hide_navigation_toolbar()
+            self.brand_label.hide()
+            self.brand_combo.hide()
+            self.image_dir = dir_path
+            self.load_images()
+            self.status_bar.showMessage(f"Loaded brand folder: {os.path.basename(dir_path)}")
+    
+    def open_main_directory(self):
+        start_path = str(
+            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH.is_dir() else Path.home()
+        )
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "Select Main Folder (contains brand folders)", start_path
+        )
+        if dir_path:
+            self._load_main_directory(Path(dir_path))
+
+
+    def _load_main_directory(self, directory):
+        directory = Path(directory)
+        self.brand_folders = sorted(
+            str(item) for item in directory.iterdir() if item.is_dir()
+        )
+        if not self.brand_folders:
+            QMessageBox.warning(
+                self, "No Brand Folders",
+                f"The selected folder has no brand subdirectories:\n{directory}"
+            )
+            return
+
+
+        self.show_navigation_toolbar()
+        self.brand_label.show()
+        self.brand_combo.show()
+        self.brand_combo.blockSignals(True)
+        self.brand_combo.clear()
+        self.brand_combo.addItems([Path(folder).name for folder in self.brand_folders])
+        self.brand_combo.blockSignals(False)
+        self.current_brand_index = 0
+        self.load_current_brand()
+    
+    def load_current_brand(self):
+        if 0 <= self.current_brand_index < len(self.brand_folders):
+            brand_path = self.brand_folders[self.current_brand_index]
+            self.image_dir = brand_path
+            extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp')
+            try:
+                files = sorted(os.listdir(self.image_dir))
+                self.image_paths = [os.path.join(self.image_dir, f) for f in files if f.lower().endswith(extensions)]
+            except Exception as e:
+                self.image_paths = []
+                self.status_bar.showMessage(f"Error scanning: {e}")
+
+
+            brand_name = os.path.basename(brand_path)
+            self.current_brand_label.setText(f"Current Brand: {brand_name} ({self.current_brand_index + 1}/{len(self.brand_folders)})")
+            
+            self.brand_combo.blockSignals(True)
+            self.brand_combo.setCurrentIndex(self.current_brand_index)
+            self.brand_combo.blockSignals(False)
+
+
+            self.prev_brand_btn.setEnabled(self.current_brand_index > 0)
+            self.next_brand_btn.setEnabled(self.current_brand_index < len(self.brand_folders) - 1)
+            self.status_bar.showMessage(f"Loading brand: {brand_name}...")
+            QApplication.processEvents()
+            self.load_page()
+    
+    def previous_brand(self):
+        if self.current_brand_index > 0:
+            self.save_all_annotations()
+            self.current_brand_index -= 1
+            self.load_current_brand()
+    
+    def next_brand(self):
+        if self.current_brand_index < len(self.brand_folders) - 1:
+            self.save_all_annotations()
+            self.current_brand_index += 1
+            self.load_current_brand()
+    
+    def load_page(self):
+        self.loading_session_id += 1
+        current_session = self.loading_session_id
+
+
+        for widget in self.annotation_widgets: widget.deleteLater()
+        self.annotation_widgets.clear()
+        
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            if item.widget(): item.widget().setParent(None)
+        
+        self.image_count_label.setText(f"0 / {len(self.image_paths)}")
+        page_images = self.image_paths
+        cols = int(self.grid_combo.currentText().split('x')[0])
+        
+        viewport_width = self.grid_scroll.viewport().width()
+        spacing = self.grid_layout.spacing()
+        margins = self.grid_layout.contentsMargins()
+        total_spacing = (cols - 1) * spacing + margins.left() + margins.right()
+        if viewport_width < 100: viewport_width = self.width() - 40
+        widget_size = max(100, (viewport_width - total_spacing - 25) // cols)
+        
+        for i, img_path in enumerate(page_images):
+            if self.loading_session_id != current_session: return
+            widget = AnnotationWidget(img_path, target_size=widget_size, parent=self)
+            if not os.path.exists(os.path.splitext(img_path)[0] + ".txt"):
+                widget.annotations = [
+                    annotation.copy()
+                    for annotation in self.review_previews.get(_path_key(img_path), [])
+                ]
+            widget.annotationChanged.connect(self.on_widget_selected)
+            self.annotation_widgets.append(widget)
+            
+            row, col = i // cols, i % cols
+            self.grid_layout.addWidget(widget, row, col)
+            
+            if i % 5 == 0:
+                QApplication.processEvents()
+                self.image_count_label.setText(f"{i + 1} / {len(self.image_paths)}")
+
+
+        self.grid_widget.update()
+        self.image_count_label.setText(f"{len(self.image_paths)} / {len(self.image_paths)}")
+
+
+    def load_images(self):
+        self.status_bar.showMessage("Loading images...")
+        QApplication.processEvents()
+        for widget in self.annotation_widgets: widget.deleteLater()
+        self.annotation_widgets.clear()
+
+
+        extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp')
+        files = sorted(os.listdir(self.image_dir))
+        self.image_paths = [os.path.join(self.image_dir, f) for f in files if f.lower().endswith(extensions)]
+        self.load_page()
+        self.status_bar.showMessage(f"Loaded {len(self.image_paths)} images")
+
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_widget_sizes()
+
+
+    def update_widget_sizes(self):
+        if not self.annotation_widgets: return
+        viewport_width = self.grid_scroll.viewport().width()
+        if viewport_width < 100: return
+            
+        cols = int(self.grid_combo.currentText().split('x')[0])
+        spacing = self.grid_layout.spacing()
+        margins = self.grid_layout.contentsMargins()
+        total_spacing = (cols - 1) * spacing + margins.left() + margins.right()
+        widget_size = max(100, (viewport_width - total_spacing - 25) // cols)
+        
+        for widget in self.annotation_widgets:
+            if widget.width() != widget_size: widget.setFixedSize(widget_size, widget_size)
+
+
+    def update_grid(self):
+        for widget in self.annotation_widgets: self.grid_layout.removeWidget(widget)
+        self.update_widget_sizes()
+        cols = int(self.grid_combo.currentText().split('x')[0])
+        for i, widget in enumerate(self.annotation_widgets):
+            self.grid_layout.addWidget(widget, i // cols, i % cols)
+        self.grid_widget.update()
+    
+    def on_widget_selected(self, image_path, annotations):
+        selected_count = len([w for w in self.annotation_widgets if w.selected])
+        self.status_bar.showMessage(f"Selected: {os.path.basename(image_path)} ({selected_count} total selected)")
+
+
+    def select_all_images(self):
+        for widget in self.annotation_widgets:
+            widget.selected = True
+            widget.update()
+        self.status_bar.showMessage(f"Selected all {len(self.annotation_widgets)} images.")
+
+
+    def deselect_all_images(self):
+        for widget in self.annotation_widgets:
+            widget.selected = False
+            widget.update()
+        self.status_bar.showMessage("Deselected all images.")
+
+
+    def delete_selected_labels(self):
+        selected_widgets = [w for w in self.annotation_widgets if w.selected]
+        if not selected_widgets:
+            QMessageBox.warning(self, "No Selection", "Please select one or more images first.")
+            return
+
+
+        msg = f"Delete annotation for:\n{os.path.basename(selected_widgets[0].image_path)} ?" if len(selected_widgets) == 1 else f"Delete annotations for {len(selected_widgets)} selected images?"
+        reply = QMessageBox.question(self, "Delete Labels", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes: return
+
+
+        deleted_count = 0
+        for widget in selected_widgets:
+            txt_path = os.path.splitext(widget.image_path)[0] + ".txt"
+            widget.clear_annotations()
+            widget.selected = False
+            self.review_previews.pop(_path_key(widget.image_path), None)
+            if os.path.exists(txt_path):
+                try:
+                    os.remove(txt_path)
+                    deleted_count += 1
+                except Exception as e: print(f"Error deleting {txt_path}: {e}")
+            widget.update()
+        self.status_bar.showMessage(f"Deleted {deleted_count} annotation files.")
+
+
+    def delete_labels_small_images(self):
+        if not self.image_dir or not os.path.isdir(self.image_dir):
+            QMessageBox.warning(self, "No Folder", "Please open a folder first.")
+            return
+
+
+        SIZE_LIMIT_BYTES = 9 * 1024
+        extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp')
+        targets = []
+        for f in os.listdir(self.image_dir):
+            if not f.lower().endswith(extensions): continue
+            img_path = os.path.join(self.image_dir, f)
+            try:
+                if os.path.getsize(img_path) <= SIZE_LIMIT_BYTES:
+                    txt_path = os.path.splitext(img_path)[0] + '.txt'
+                    if os.path.exists(txt_path): targets.append((img_path, txt_path))
+            except: pass
+
+
+        if not targets:
+            QMessageBox.information(self, "Nothing to Delete", "No annotation (.txt) files found for images ≤ 9 KB.")
+            return
+
+
+        reply = QMessageBox.question(self, "Delete Labels", f"Found {len(targets)} image(s) ≤ 9 KB with labels. Delete their .txt files?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes: return
+
+
+        deleted_count, fail_count = 0, 0
+        deleted_paths = set()
+        for img_path, txt_path in targets:
+            try:
+                os.remove(txt_path)
+                deleted_count += 1
+                deleted_paths.add(img_path)
+            except Exception as e:
+                print(f"Error deleting {txt_path}: {e}")
+                fail_count += 1
+
+
+        for widget in self.annotation_widgets:
+            if widget.image_path in deleted_paths:
+                widget.annotations = []
+                widget.is_dirty = False
+                widget.update()
+        self.status_bar.showMessage(f"Deleted {deleted_count} files. (Failed: {fail_count})")
+
+
+
+
+    def annotate_for_all(self):
+        """Transfer a saved reference annotation across the open brand folder."""
+        if not self.image_dir or not os.path.isdir(self.image_dir):
+            QMessageBox.warning(self, "No Brand Folder", "Open a brand folder first.")
+            return
+        if self.batch_worker is not None:
+            QMessageBox.information(self, "Batch Running", "An annotation batch is already running.")
+            return
+
+
+        mode, ok = QInputDialog.getItem(
+            self, "Annotate for All",
+            "Choose the target shown by your reference box:",
+            ["Name + Symbol", "Name Only", "Symbol Only"], 0, False
+        )
+        if not ok:
+            return
+
+
+        candidates = [
+            w for w in self.annotation_widgets
+            if w.annotations and os.path.isfile(w.image_path)
+        ]
+        if not candidates:
+            QMessageBox.warning(
+                self, "Reference Required",
+                "Manually annotate at least one box on a reference image, save "
+                "it, and try again. Name + Symbol can use multiple boxes."
+            )
+            return
+
+
+        if len(candidates) == 1:
+            reference = candidates[0]
+            chosen = os.path.basename(reference.image_path)
+        else:
+            names = [os.path.basename(w.image_path) for w in candidates]
+            chosen, ok = QInputDialog.getItem(
+                self, "Choose Reference Image",
+                f"Select the manually annotated reference ({mode}):",
+                names, 0, False
+            )
+            if not ok:
+                return
+            reference = candidates[names.index(chosen)]
+        reference.save_annotations()
+        reference_annotations = annotations_for_mode(reference.annotations, mode)
+        if not reference_annotations:
+            QMessageBox.warning(
+                self, "Reference Annotation Required",
+                f"{mode} ke liye reference image par sahi target ka box draw karein. "
+                "Name + Symbol mode mein multiple boxes automatically combine honge."
+            )
+            return
+
+
+        report_directory = Path(__file__).resolve().parent / "validation_reports"
+        try:
+            report_directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            QMessageBox.critical(
+                self, "Report Folder Error",
+                f"Could not create the report folder: {error}"
+            )
+            return
+        default_report = report_directory / (
+            f"{Path(self.image_dir).name}annotate_for_all"
+            f"{time.strftime('%Y%m%d_%H%M%S')}_"
+            f"{int(time.time() * 1000) % 1000:03d}.csv"
+        )
+        report_path = str(default_report)
+
+
+        reply = QMessageBox.question(
+            self, "Confirm Auto Annotation",
+            f"Use reference-guided visual matching for {mode} on the remaining "
+            f"images in '{Path(self.image_dir).name}'?\n\n"
+            f"Reference: {chosen}\n"
+            f"Auto-save alignment score: "
+            f"{EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE:.2f}\n\n"
+            "The match score is not a detection probability. Existing label files "
+            "will never be overwritten; weaker matches will be previewed only. "
+            "Review every generated box before using these labels.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+
+        image_exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+        targets = [
+            p for p in sorted(Path(self.image_dir).iterdir())
+            if p.is_file() and p.suffix.lower() in image_exts
+            and p.resolve() != Path(reference.image_path).resolve()
+        ]
+        self.annotate_all_btn.setEnabled(False)
+        self.status_bar.showMessage("Annotate for All: matching reference image...")
+        self.batch_worker = AnnotationBatchWorker(
+            self.image_dir, reference.image_path, targets, None,
+            EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE, mode, report_path, self,
+            reference_annotations=reference_annotations,
+            use_reference_transfer=True,
+        )
+        self.batch_worker.progress.connect(self._on_annotation_progress)
+        self.batch_worker.completed.connect(self._on_annotation_batch_completed)
+        self.batch_worker.failed.connect(self._on_annotation_batch_failed)
+        self.batch_worker.start()
+
+
+    def _on_annotation_progress(self, current, total, filename):
+        self.status_bar.showMessage(
+            f"Annotate for All: {current}/{total} - {filename}"
+        )
+
+
+    def _on_annotation_batch_completed(self, result):
+        worker = self.batch_worker
+        self.batch_worker = None
+        self.annotate_all_btn.setEnabled(True)
+        if worker is not None:
+            worker.deleteLater()
+
+
+        self.review_previews.update(result["previews"])
+        self.last_auto_manifest = result["manifest_path"]
+        self.undo_auto_btn.setEnabled(True)
+        if os.path.normcase(os.path.abspath(self.image_dir)) == os.path.normcase(
+            os.path.abspath(result["brand_folder"])
+        ):
+            self.load_page()
+
+
+        counts = result["counts"]
+        summary = (
+            "Method: reference-guided visual alignment and multi-scale matching "
+            "(match score, not detector confidence)\n"
+            f"Mode: {result['mode']}\n"
+            f"Total images (including reference): {result['total_images']}\n"
+            f"Successfully annotated: {counts['success']}\n"
+            f"Skipped (existing labels): {counts['skipped_existing']}\n"
+            f"Weak alignment (preview only): {counts['low_confidence']}\n"
+            f"Missing detections: {counts['missing']}\n"
+            f"Failed images: {counts['failed']}\n"
+            f"Processing time: {result['processing_seconds']:.1f} seconds\n\n"
+            f"CSV report: {result['report_path']}\n"
+            "Review generated boxes before using these labels for training."
+        )
+        self.status_bar.showMessage(
+            f"Annotate for All complete | {counts['success']} saved, "
+            f"{counts['low_confidence']} for review, {counts['missing']} missing, "
+            f"{counts['failed']} failed"
+        )
+        QMessageBox.information(self, "Annotate for All - Summary", summary)
+
+
+    def _on_annotation_batch_failed(self, message):
+        worker = self.batch_worker
+        self.batch_worker = None
+        self.annotate_all_btn.setEnabled(True)
+        if worker is not None:
+            worker.deleteLater()
+        QMessageBox.critical(self, "Annotate for All Failed", message)
+        self.status_bar.showMessage("Annotate for All failed")
+
+
+    def undo_last_auto_annotation(self):
+        if not self.last_auto_manifest or not os.path.isfile(self.last_auto_manifest):
+            QMessageBox.information(self, "Undo Auto Annotation", "No undo manifest is available.")
+            self.undo_auto_btn.setEnabled(False)
+            return
+        try:
+            with open(self.last_auto_manifest, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            brand_folder = Path(manifest["brand_folder"]).resolve()
+            removed, preserved = 0, 0
+            for entry in manifest.get("generated", []):
+                label_path = Path(entry["label_path"]).resolve()
+                if label_path.parent != brand_folder or not label_path.is_file():
+                    preserved += 1
+                    continue
+                if _sha256_file(label_path) != entry["sha256"]:
+                    preserved += 1
+                    continue
+                label_path.unlink()
+                removed += 1
+            self.review_previews.clear()
+            if os.path.isdir(self.image_dir):
+                self.load_page()
+            QMessageBox.information(
+                self, "Undo Auto Annotation",
+                f"Removed {removed} unchanged generated label(s).\n"
+                f"Preserved {preserved} missing, moved, or edited label(s)."
+            )
+            self.last_auto_manifest = None
+            self.undo_auto_btn.setEnabled(False)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            QMessageBox.critical(self, "Undo Auto Annotation Failed", str(error))
+
+
+    def save_all_annotations(self):
+        saved_count = sum(1 for w in self.annotation_widgets if w.save_annotations())
+        self.status_bar.showMessage(f"Saved annotations for {saved_count} images")
+    
+    def clear_all_annotations(self):
+        reply = QMessageBox.question(self, 'Clear All', 'Are you sure you want to clear ALL annotations?', QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            for widget in self.annotation_widgets: widget.clear_annotations()
+            self.review_previews.clear()
+            self.status_bar.showMessage("All annotations cleared")
+    
+    def closeEvent(self, event):
+        if self.batch_worker is not None and self.batch_worker.isRunning():
+            QMessageBox.warning(
+                self, "Annotation Batch Running",
+                "Wait for Annotate for All to finish before closing the application."
+            )
+            event.ignore()
+            return
+        self.save_all_annotations()
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = AnnotationTool()
+    window.show()
+    sys.exit(app.exec_())

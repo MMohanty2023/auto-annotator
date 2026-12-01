@@ -1,0 +1,15 @@
+# Environments / caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Large or user-specific artifacts
+*.pt
+*.onnx
+_backups/
+workspace/
+brand_accuracy_tool/outputs/
+brand_accuracy_tool/logs/
+brand_accuracy_tool/database/*.db
