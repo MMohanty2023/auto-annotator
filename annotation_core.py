@@ -1592,6 +1592,9 @@ class ImagePreviewDialog(QDialog):
         hr_image = reader.read()
         self.original_pixmap = QPixmap.fromImage(hr_image) if not hr_image.isNull() else self.parent_widget.qpixmap
         self.annotations = [ann.copy() for ann in self.parent_widget.annotations]
+        # Weak Annotate-for-All matches arrive as unsaved previews.
+        self.is_preview = bool(getattr(self.parent_widget, "is_preview", False))
+        self.loaded_annotations = [ann.copy() for ann in self.annotations]
         
         self.selected_idx = -1
         self.drawing = False
@@ -1599,14 +1602,22 @@ class ImagePreviewDialog(QDialog):
         self.active_handle = None
         self.mode = "MOVE"
         self.info_label.setText(f"Loaded: {os.path.basename(self.image_path)} | Mode: MOVE")
+        if self.is_preview:
+            self.info_label.setText(
+                f"{os.path.basename(self.image_path)}: dashed orange = UNSAVED weak-match "
+                "suggestion. Drag/resize it onto the brand, or Delete it and draw (X); "
+                "press S to save. A/D/Esc leave it unsaved.")
         
         self.btn_prev.setEnabled(self.current_index > 0)
         self.btn_next.setEnabled(self.current_index < len(self.widgets_list) - 1)
         self.update_display()
 
 
-    def save_current_context_changes(self):
+    def save_current_context_changes(self, explicit=False):
         if self.parent_widget:
+            # Never save an untouched weak-match preview just by navigating away.
+            if self.is_preview and not explicit and self.annotations == self.loaded_annotations:
+                return
             self.parent_widget.annotations = self.annotations
             self.parent_widget.is_dirty = True
             self.parent_widget.save_annotations()
@@ -1667,8 +1678,12 @@ class ImagePreviewDialog(QDialog):
             if i == self.selected_idx:
                 painter.setPen(QPen(QColor(255, 0, 0), 3))
             else:
-                color = QColor(255, 165, 0) if self.mode == "CROP" else QColor(0, 255, 0)
-                painter.setPen(QPen(color, 2))
+                if self.mode == "CROP":
+                    painter.setPen(QPen(QColor(255, 165, 0), 2))
+                elif self.is_preview:
+                    painter.setPen(QPen(QColor(249, 115, 22), 3, Qt.DashLine))
+                else:
+                    painter.setPen(QPen(QColor(0, 255, 0), 2))
             painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
             
             if i == self.selected_idx:
@@ -1834,7 +1849,7 @@ class ImagePreviewDialog(QDialog):
             if self.selected_idx != -1: self.perform_crop()
             else: QMessageBox.warning(self, "No Crop Area", "Please draw or select a crop area first.")
         else:
-            self.save_current_context_changes()
+            self.save_current_context_changes(explicit=True)
             self.accept()
 
 
@@ -2020,16 +2035,19 @@ class AnnotationTool(QMainWindow):
         toolbar.setSpacing(7)
         
         # --- MERGED UTILITY CONTROL BUTTON ---
-        self.open_pipeline_btn = QPushButton("🚀 Open Dataset Automation Pipeline")
+        self.open_pipeline_btn = QPushButton("🚀 Pipeline")
+        self.open_pipeline_btn.setToolTip("Open the dataset automation pipeline (clean, rename, sync, crop, transfer, restore)")
         self.open_pipeline_btn.setProperty("role", "primary")
         self.open_pipeline_btn.clicked.connect(self.open_pipeline_dialog)
         toolbar.addWidget(self.open_pipeline_btn)
         
-        self.open_brand_btn = QPushButton("📁 Open Brand Folder")
+        self.open_brand_btn = QPushButton("📁 Brand Folder")
+        self.open_brand_btn.setToolTip("Open a single brand folder")
         self.open_brand_btn.clicked.connect(self.open_brand_directory)
         toolbar.addWidget(self.open_brand_btn)
         
-        self.open_main_btn = QPushButton("📂 Open Main Folder (Multi-Brand)")
+        self.open_main_btn = QPushButton("📂 Main Folder")
+        self.open_main_btn.setToolTip("Open a main folder that contains brand folders")
         self.open_main_btn.clicked.connect(self.open_main_directory)
         toolbar.addWidget(self.open_main_btn)
 
@@ -2055,7 +2073,8 @@ class AnnotationTool(QMainWindow):
         toolbar.addWidget(self.annotate_all_btn)
 
 
-        self.undo_auto_btn = QPushButton("Undo Last Auto Annotation")
+        self.undo_auto_btn = QPushButton("↩ Undo Auto")
+        self.undo_auto_btn.setToolTip("Undo the last Annotate for All run (edited labels are kept)")
         self.undo_auto_btn.setEnabled(False)
         self.undo_auto_btn.clicked.connect(self.undo_last_auto_annotation)
         toolbar.addWidget(self.undo_auto_btn)
