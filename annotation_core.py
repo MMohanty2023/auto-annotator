@@ -19,17 +19,18 @@ from PyQt5.QtWidgets import (
     QGridLayout, QScrollArea, QPushButton, QLabel, QComboBox, QStatusBar, QFrame,
     QMessageBox, QLineEdit, QFileDialog, QGroupBox, QRadioButton, QTextEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget,
-    QCompleter, QInputDialog
+    QCompleter, QInputDialog, QCheckBox, QDialogButtonBox
 )
 from PyQt5.QtCore import Qt, QSize, pyqtSignal, QRect, QPoint, QThread
 from PyQt5.QtGui import QPainter, QColor, QPixmap, QFont, QPen, QKeySequence, QImageReader
 
+from beviq.core import dataset_ops, safety
+from beviq.core import settings as beviq_settings
 
 
-
-DEFAULT_DATASET_PATH = Path(
-    r"C:\Users\madhusmita.m_droisys\Desktop\Dataset\november 2026\new folder - annotate"
-)
+# Configured in beviq_settings.json ("default_dataset_path") or the BEVIQ_DATASET
+# environment variable. None when unset or missing.
+DEFAULT_DATASET_PATH = beviq_settings.default_dataset_path()
 EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE = 0.5
 YOLO = None
 
@@ -846,9 +847,257 @@ class AnnotationBatchWorker(QThread):
 
 
 # ==============================================================================
+# SAFE DATASET TOOLS (shared by both pipeline dialogs)
+# ==============================================================================
+class SafeDatasetToolsMixin:
+    """Dry-run-first dataset tools.
+
+    Every tool first shows a read-only plan (and writes a CSV listing every file
+    it would touch). Nothing changes unless the user explicitly applies it, and
+    every applied change is backed up with an undo manifest. Images are never
+    deleted: the cleanup tool moves files into a quarantine folder instead.
+
+    Requires ``self.src_entry``, ``self.dest_entry``, ``self.class_entry``,
+    ``self.radio_move``, ``self.brand_text_area`` and ``self.log(message)``.
+    """
+
+    def _source_root(self):
+        src = self.src_entry.text().strip()
+        if not src or not os.path.isdir(src):
+            QMessageBox.critical(self, "Error", "Please pick a valid Input / Source Folder first!")
+            return None
+        return Path(src)
+
+    def _log_paths(self, title, paths, limit=8):
+        paths = list(paths)
+        self.log(f"  {title}: {len(paths)}")
+        for path in paths[:limit]:
+            self.log(f"     · {path}")
+        if len(paths) > limit:
+            self.log(f"     … and {len(paths) - limit} more (see the plan report)")
+
+    def _confirm_apply(self, title, text, apply_label="Apply (with backup)",
+                       keep_label="Dry run only"):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setInformativeText(
+            f"Choose '{keep_label}' to leave every file unchanged. Applied changes "
+            "are backed up and can be undone with 'Restore from Backup'."
+        )
+        apply_button = box.addButton(apply_label, QMessageBox.AcceptRole)
+        keep_button = box.addButton(keep_label, QMessageBox.RejectRole)
+        box.setDefaultButton(keep_button)
+        box.exec_()
+        return box.clickedButton() is apply_button
+
+    def _choose_cleanup_categories(self, plan):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Clean Dataset - choose what to quarantine")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            "Nothing is deleted. Checked files are MOVED to a quarantine folder\n"
+            "and can be restored at any time. Leave everything unchecked for a dry run."
+        ))
+        boxes = {}
+        for key, label in dataset_ops.CLEANUP_CATEGORIES.items():
+            count = len(plan["categories"][key])
+            box = QCheckBox(f"{label}  ({count})")
+            box.setEnabled(count > 0)
+            boxes[key] = box
+            layout.addWidget(box)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Quarantine checked files")
+        buttons.button(QDialogButtonBox.Cancel).setText("Dry run only")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return []
+        return [key for key, box in boxes.items() if box.isChecked()]
+
+    def _log_session_done(self, session):
+        self.log(f"   Backup / undo manifest: {session.manifest_path}")
+
+    # ------------------------------------------------------------------ tools
+    def run_cleanup(self):
+        root = self._source_root()
+        if root is None:
+            return
+        self.log("▶ Clean Dataset - dry run (nothing is changed yet)")
+        plan = dataset_ops.plan_cleanup(root)
+        rows = [{"category": key, "path": path}
+                for key, paths in plan["categories"].items() for path in paths]
+        report = dataset_ops.write_plan_report("cleanup", rows)
+        for key, label in dataset_ops.CLEANUP_CATEGORIES.items():
+            self._log_paths(label, plan["categories"][key])
+        self.log(f"  Full list: {report}")
+        if not rows:
+            QMessageBox.information(self, "Clean Dataset", "No problems found.")
+            return
+        selected = self._choose_cleanup_categories(plan)
+        if not selected:
+            self.log("  Dry run only - nothing was changed.")
+            return
+        session = safety.SafetySession("clean dataset")
+        counts = dataset_ops.apply_cleanup(plan, selected, session)
+        total = sum(counts.values())
+        self.log(f"✅ Moved {total} file(s) to quarantine: {session.quarantine_root}")
+        self._log_session_done(session)
+        QMessageBox.information(
+            self, "Clean Dataset",
+            f"Moved {total} file(s) to quarantine (nothing was deleted).\n\n"
+            f"Quarantine folder:\n{session.quarantine_root}"
+        )
+
+    def run_rename(self):
+        root = self._source_root()
+        if root is None:
+            return
+        self.log("▶ Smart Renaming - dry run (nothing is changed yet)")
+        plan = dataset_ops.plan_rename(root)
+        report = dataset_ops.write_plan_report("rename", plan["renames"])
+        for problem in plan["problems"]:
+            self.log(f"  ⚠️ {problem}")
+        self._log_paths("Files to rename", [f"{Path(op['path']).name} → {Path(op['dest']).name}"
+                                            for op in plan["renames"]])
+        self.log(f"  Full list: {report}")
+        if not plan["renames"]:
+            QMessageBox.information(self, "Smart Renaming", "Nothing needs renaming.")
+            return
+        folders = len({op["folder"] for op in plan["renames"]})
+        if not self._confirm_apply(
+                "Smart Renaming",
+                f"Rename {len(plan['renames'])} file(s) in {folders} folder(s)?\n"
+                "Each file keeps its real extension and its label follows it."):
+            self.log("  Dry run only - nothing was changed.")
+            return
+        session = safety.SafetySession("smart rename")
+        try:
+            dataset_ops.apply_rename(plan, session)
+        except Exception as error:
+            self.log(f"❌ Renaming failed and was rolled back: {error}")
+            QMessageBox.critical(self, "Smart Renaming",
+                                 f"Renaming failed and was rolled back:\n{error}")
+            return
+        self.log(f"✅ Renamed {len(plan['renames'])} file(s).")
+        self._log_session_done(session)
+        QMessageBox.information(self, "Smart Renaming", "File renaming completed successfully!")
+
+    def run_class_sync(self):
+        root = self._source_root()
+        if root is None:
+            return
+        reference = self.class_entry.text().strip()
+        if not reference or not os.path.isfile(reference):
+            QMessageBox.critical(self, "Error", "Please select the reference classes.txt file!")
+            return
+        self.log("▶ Sync Class IDs - dry run (nothing is changed yet)")
+        plan = dataset_ops.plan_class_sync(root, reference)
+        report = dataset_ops.write_plan_report(
+            "class_sync", [{"path": c["path"], "new_id": c["new_id"]} for c in plan["changes"]])
+        self._log_paths("Label files to rewrite", [c["path"] for c in plan["changes"]])
+        self._log_paths("classes.txt files to update", plan["classes_updates"])
+        self._log_paths("Folders not in classes.txt (skipped)", plan["unmatched"])
+        if plan["multi_class_files"]:
+            self._log_paths("⚠️ Label files with SEVERAL class IDs", plan["multi_class_files"])
+        self.log(f"  Full list: {report}")
+        if not (plan["changes"] or plan["classes_updates"] or plan["unmatched"]):
+            QMessageBox.information(self, "Sync Class IDs", "All class IDs are already in sync.")
+            return
+        text = (f"Rewrite class IDs in {len(plan['changes'])} label file(s) and update "
+                f"{len(plan['classes_updates'])} classes.txt file(s)?")
+        if plan["multi_class_files"]:
+            text += (f"\n\n⚠️ {len(plan['multi_class_files'])} label file(s) contain more than "
+                     "one class ID. Syncing gives every box the brand-folder ID and erases "
+                     "those other classes.")
+        if not self._confirm_apply("Sync Class IDs", text):
+            self.log("  Dry run only - nothing was changed.")
+            return
+        session = safety.SafetySession("sync class ids")
+        counts = dataset_ops.apply_class_sync(plan, session)
+        self.log(f"✅ Updated {counts['labels']} label file(s) and "
+                 f"{counts['classes_files']} classes.txt file(s).")
+        self._log_session_done(session)
+        QMessageBox.information(self, "Sync Class IDs", "Label sync complete (backed up).")
+
+    def run_folder_transfer(self):
+        root = self._source_root()
+        if root is None:
+            return
+        dest = self.dest_entry.text().strip()
+        if not dest:
+            QMessageBox.critical(self, "Error", "Folder transfer needs an Output / Destination folder!")
+            return
+        brands = [line.strip() for line in self.brand_text_area.toPlainText().splitlines() if line.strip()]
+        if not brands:
+            QMessageBox.critical(self, "Error", "Please paste at least one brand name in the text box!")
+            return
+        mode = "move" if self.radio_move.isChecked() else "copy"
+        self.log(f"▶ Folder transfer ({mode.upper()}) - dry run (nothing is changed yet)")
+        plan = dataset_ops.plan_folder_transfer(root, dest, brands)
+        self._log_paths(f"Folders to {mode}", [op["brand"] for op in plan["ops"]])
+        self._log_paths("Not found in source", plan["missing"])
+        self._log_paths("Already in destination (skipped, never overwritten)", plan["conflicts"])
+        if not plan["ops"]:
+            QMessageBox.information(self, "Folder Transfer", "No folders to transfer.")
+            return
+        warning = ("MOVE: the folders will be removed from the source location."
+                   if mode == "move" else "COPY: the source folders stay where they are.")
+        if not self._confirm_apply("Folder Transfer",
+                                   f"{mode.title()} {len(plan['ops'])} folder(s) to\n{dest}?\n\n{warning}"):
+            self.log("  Dry run only - nothing was changed.")
+            return
+        session = safety.SafetySession(f"folder {mode}")
+        result = dataset_ops.apply_folder_transfer(plan, mode, session)
+        for error in result["errors"]:
+            self.log(f"❌ {error}")
+        self.log(f"✅ Transfer completed: {result['done']} folder(s).")
+        self._log_session_done(session)
+        QMessageBox.information(
+            self, "Folder Transfer",
+            f"Processed: {result['done']}\nSkipped: {len(plan['missing']) + len(plan['conflicts'])}"
+            f"\nErrors: {len(result['errors'])}"
+        )
+
+    def restore_from_backup(self):
+        start = beviq_settings.workspace_dir() / "manifests"
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select the operation to undo", str(start if start.is_dir() else Path.home()),
+            "Backup manifest (*.json)")
+        if not path:
+            return
+        try:
+            preview = safety.restore_session(path, dry_run=True)
+        except (OSError, ValueError, KeyError) as error:
+            QMessageBox.critical(self, "Restore from Backup", f"Cannot read manifest:\n{error}")
+            return
+        count, skipped = len(preview["restored"]), preview["skipped"]
+        for item in skipped:
+            self.log(f"  skip: {item['path']} - {item['reason']}")
+        if count == 0:
+            QMessageBox.information(self, "Restore from Backup",
+                                    f"Nothing to restore. {len(skipped)} item(s) skipped (see log).")
+            return
+        if not self._confirm_apply(
+                "Restore from Backup",
+                f"Return {count} file(s)/folder(s) to their state before this operation?\n"
+                f"{len(skipped)} item(s) will be skipped (see log).",
+                apply_label="Restore", keep_label="Cancel"):
+            return
+        result = safety.restore_session(path)
+        self.log(f"✅ Restored {len(result['restored'])} item(s); skipped {len(result['skipped'])}.")
+        if result["restore_manifest"]:
+            self.log(f"   This restore can itself be undone: {result['restore_manifest']}")
+        QMessageBox.information(self, "Restore from Backup",
+                                f"Restored {len(result['restored'])} item(s).")
+
+
+# ==============================================================================
 # PART 1: PIPELINE AUTOMATION CONTROL PANEL (Originally Gui_3.py)
 # ==============================================================================
-class PipelineControlDialog(QDialog):
+class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
     """
     Houses the automated pipeline operations converted to native PyQt5 layout
     to avoid running broken cross-framework event loops.
@@ -857,11 +1106,9 @@ class PipelineControlDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Account360 AI Dataset Pipeline Control 🚀")
         self.resize(750, 750)
-        self.detected_model = str(
-            Path(__file__).resolve().parent / "shape_detection_model_v8_30042026.pt"
-        )
+        self.detected_model = str(beviq_settings.crop_model_path())
         self.setup_ui()
-        if DEFAULT_DATASET_PATH.is_dir():
+        if DEFAULT_DATASET_PATH is not None:
             self.src_entry.setText(str(DEFAULT_DATASET_PATH))
 
 
@@ -914,10 +1161,10 @@ class PipelineControlDialog(QDialog):
         transfer_group = QGroupBox(" Folder Transfer Configuration ")
         trans_vbox = QVBoxLayout(transfer_group)
         self.radio_move = QRadioButton("Move Folders (Cut-Paste)")
-        self.radio_move.setChecked(True)
         self.radio_copy = QRadioButton("Copy Folders (Duplicate)")
-        trans_vbox.addWidget(self.radio_move)
+        self.radio_copy.setChecked(True)
         trans_vbox.addWidget(self.radio_copy)
+        trans_vbox.addWidget(self.radio_move)
         mid_layout.addWidget(transfer_group)
         
         layout.addLayout(mid_layout)
@@ -936,17 +1183,17 @@ class PipelineControlDialog(QDialog):
         action_group = QGroupBox(" Pipeline Execution Tools ")
         action_grid = QGridLayout(action_group)
         
-        btn_clean = QPushButton("1. Clean Dataset")
+        btn_clean = QPushButton("1. Clean Dataset (preview → quarantine)")
         btn_clean.clicked.connect(self.run_cleanup)
         action_grid.addWidget(btn_clean, 0, 0)
 
 
-        btn_rename = QPushButton("2. Smart Renaming")
+        btn_rename = QPushButton("2. Smart Renaming (preview first)")
         btn_rename.clicked.connect(self.run_rename)
         action_grid.addWidget(btn_rename, 0, 1)
 
 
-        btn_sync = QPushButton("3. Sync Class IDs")
+        btn_sync = QPushButton("3. Sync Class IDs (preview first)")
         btn_sync.clicked.connect(self.run_class_sync)
         action_grid.addWidget(btn_sync, 1, 0)
 
@@ -959,7 +1206,11 @@ class PipelineControlDialog(QDialog):
         self.btn_transfer = QPushButton("5. Execute Filtered Folder Transfer (Move/Copy)")
         self.btn_transfer.clicked.connect(self.run_folder_transfer)
         action_grid.addWidget(self.btn_transfer, 2, 0, 1, 2)
-        
+
+        btn_restore = QPushButton("↩ Restore from Backup (undo an operation)")
+        btn_restore.clicked.connect(self.restore_from_backup)
+        action_grid.addWidget(btn_restore, 3, 0, 1, 2)
+
         layout.addWidget(action_group)
 
 
@@ -975,7 +1226,7 @@ class PipelineControlDialog(QDialog):
         if is_dir:
             path = QFileDialog.getExistingDirectory(self, "Select Directory")
         else:
-            path, _ = QFileDialog.getOpenFileName(self, "Select File", "", "Text Files (.txt);;All Files ()")
+            path, _ = QFileDialog.getOpenFileName(self, "Select File", "", "Text Files (*.txt);;All Files (*)")
         if path:
             target_entry.setText(os.path.normpath(path))
 
@@ -983,187 +1234,6 @@ class PipelineControlDialog(QDialog):
     def log(self, message):
         self.log_text.append(message)
         QApplication.processEvents()
-
-
-    # CORE LOGIC CONVERTED DIRECTLY FROM TKINTER METHODS
-    def run_cleanup(self):
-        src = self.src_entry.text().strip()
-        if not src:
-            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
-            return
-        self.log("▶ Starting Dataset Cleanup Operations...")
-        try:
-            total_deleted = 0
-            image_exts = {'.jpg', '.jpeg', '.png'}
-            allowed_exts = {'.jpg', '.jpeg', '.png', '.txt'}
-
-
-            for folder in os.listdir(src):
-                sub_dir = os.path.join(src, folder)
-                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
-                    continue
-
-
-                all_files = os.listdir(sub_dir)
-                for file in all_files:
-                    file_path = os.path.join(sub_dir, file)
-                    if not os.path.isfile(file_path):
-                        continue
-                    ext = Path(file).suffix.lower()
-
-
-                    if ext not in allowed_exts:
-                        if file != "classes.txt":
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed unsupported extension file: {file}")
-                            total_deleted += 1
-                            continue
-
-
-                    if ext == '.txt' and file != "classes.txt":
-                        if os.path.getsize(file_path) == 0:
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed 0KB text label: {file}")
-                            total_deleted += 1
-                            stem = Path(file).stem
-                            for img_ext in image_exts:
-                                potential_img = os.path.join(sub_dir, f"{stem}{img_ext}")
-                                if os.path.exists(potential_img):
-                                    os.remove(potential_img)
-                                    self.log(f"🗑️ Removed parent image of 0KB text file: {Path(potential_img).name}")
-                                    total_deleted += 1
-                            continue
-
-
-                remaining_files = os.listdir(sub_dir)
-                for file in remaining_files:
-                    file_path = os.path.join(sub_dir, file)
-                    if not os.path.isfile(file_path):
-                        continue
-                    ext = Path(file).suffix.lower()
-                    if ext in image_exts:
-                        stem = Path(file).stem
-                        matching_txt = os.path.join(sub_dir, f"{stem}.txt")
-                        has_labels_present = any(f.endswith('.txt') and f != "classes.txt" for f in remaining_files)
-                        if has_labels_present and not os.path.exists(matching_txt):
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed image lacking coordinate labels: {file}")
-                            total_deleted += 1
-
-
-            self.log(f"✅ Cleanup finished. Cleaned up {total_deleted} invalid/corrupted files.")
-            QMessageBox.information(self, "Success", f"Cleanup completed! Removed {total_deleted} files.")
-        except Exception as e:
-            self.log(f"❌ Error during cleanup: {str(e)}")
-
-
-    def run_rename(self):
-        src = self.src_entry.text().strip()
-        if not src:
-            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
-            return
-        self.log("▶ Starting File Renaming Stage...")
-        try:
-            image_extensions = {'.jpg', '.jpeg', '.png'}
-            for folder in os.listdir(src):
-                sub_dir = os.path.join(src, folder)
-                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
-                    continue
-                self.log(f"Processing directory: {folder}")
-                all_items = os.listdir(sub_dir)
-                images = [f for f in all_items if Path(f).suffix.lower() in image_extensions]
-                txts = {Path(f).stem: f for f in all_items if Path(f).suffix.lower() == '.txt' and f != "classes.txt"}
-                temp_renamed = []
-
-
-                for count, img_file in enumerate(images):
-                    img_path = os.path.join(sub_dir, img_file)
-                    img_stem = Path(img_file).stem
-                    temp_img_name = f"temp_{folder}file{count}{Path(img_file).suffix}"
-                    temp_img_path = os.path.join(sub_dir, temp_img_name)
-                    
-                    temp_txt_path = None
-                    txt_path = None
-                    if img_stem in txts:
-                        txt_file = txts[img_stem]
-                        txt_path = os.path.join(sub_dir, txt_file)
-                        temp_txt_name = f"temp_{folder}file{count}.txt"
-                        temp_txt_path = os.path.join(sub_dir, temp_txt_name)
-                    
-                    os.rename(img_path, temp_img_path)
-                    if txt_path and temp_txt_path:
-                        os.rename(txt_path, temp_txt_path)
-                    temp_renamed.append((temp_img_path, temp_txt_path, count))
-
-
-                for temp_img, temp_txt, idx in temp_renamed:
-                    final_img = os.path.join(sub_dir, f"{folder}_{idx}.jpg")
-                    os.rename(temp_img, final_img)
-                    if temp_txt:
-                        final_txt = os.path.join(sub_dir, f"{folder}_{idx}.txt")
-                        os.rename(temp_txt, final_txt)
-
-
-            self.log("✅ Dataset files renamed safely.")
-            QMessageBox.information(self, "Success", "File renaming completed successfully!")
-        except Exception as e:
-            self.log(f"❌ Error during Rename step: {str(e)}")
-
-
-    def run_class_sync(self):
-        src = self.src_entry.text().strip()
-        ref_class_file = self.class_entry.text().strip()
-        if not src or not ref_class_file or not os.path.exists(ref_class_file):
-            QMessageBox.critical(self, "Error", "Input path or Reference classes.txt file is missing!")
-            return
-        self.log("▶ Syncing Class Labels...")
-        try:
-            with open(ref_class_file, "r") as f:
-                class_name_list = f.read().strip().split("\n")
-            all_dirs = [d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))]
-            unmatched = []
-
-
-            for dir_name in all_dirs:
-                if dir_name not in class_name_list:
-                    unmatched.append(dir_name)
-                    continue
-                dir_path = os.path.join(src, dir_name)
-                dst_classes_path = os.path.join(dir_path, "classes.txt")
-                if os.path.exists(dst_classes_path):
-                    os.remove(dst_classes_path)
-                shutil.copy(ref_class_file, dst_classes_path)
-                new_id = class_name_list.index(dir_name)
-                
-                for filepath in glob.iglob(os.path.join(dir_path, '*.txt')):
-                    if filepath.lower().endswith("classes.txt"):
-                        continue
-                    with open(filepath, 'r') as file:
-                        lines = file.readlines()
-                    modified = False
-                    updated_lines = []
-                    for line in lines:
-                        parts = line.strip().split()
-                        if parts:
-                            parts[0] = str(new_id)
-                            modified = True
-                        updated_lines.append(" ".join(parts) + "\n")
-                    if modified:
-                        with open(filepath, 'w') as file:
-                            file.writelines(updated_lines)
-
-
-            if unmatched:
-                unmatched_path = os.path.join(src, "unmatched_folders.txt")
-                with open(unmatched_path, "w") as uf:
-                    uf.write("\n".join(unmatched))
-                self.log(f"⚠️ Unmatched brand names saved to: {unmatched_path}")
-
-
-            self.log(f"✅ Processed {len(all_dirs) - len(unmatched)} folders successfully.")
-            QMessageBox.information(self, "Success", "Label sync complete!")
-        except Exception as e:
-            self.log(f"❌ Error during Label adjustment step: {str(e)}")
 
 
     def run_yolo_cropping(self):
@@ -1233,64 +1303,6 @@ class PipelineControlDialog(QDialog):
             QMessageBox.information(self, "Success", "Batch Cropping operation complete!")
         except Exception as e:
             self.log(f"❌ Error during YOLO processing: {str(e)}")
-
-
-    def run_folder_transfer(self):
-        src = self.src_entry.text().strip()
-        dest = self.dest_entry.text().strip()
-        mode = "move" if self.radio_move.isChecked() else "copy"
-
-
-        if not src or not dest:
-            QMessageBox.critical(self, "Error", "Step 5 requires both Input (Source) and Output (Destination) paths!")
-            return
-
-
-        raw_text = self.brand_text_area.toPlainText().strip()
-        if not raw_text:
-            QMessageBox.critical(self, "Error", "Please paste or type at least one brand name in the Text box area!")
-            return
-
-
-        brands_to_process = [line.strip() for line in raw_text.split("\n") if line.strip()]
-        self.log(f"▶ Starting requested folder operations [{mode.upper()} mode] for {len(brands_to_process)} brand names...")
-
-
-        os.makedirs(dest, exist_ok=True)
-        success_count = 0
-        skip_count = 0
-
-
-        for brand in brands_to_process:
-            src_path = os.path.join(src, brand)
-            dest_path = os.path.join(dest, brand)
-
-
-            if os.path.exists(src_path) and os.path.isdir(src_path):
-                try:
-                    if os.path.exists(dest_path):
-                        self.log(f"⚠️ Destination already has folder '{brand}', skipping to protect override conflict...")
-                        skip_count += 1
-                        continue
-
-
-                    if mode == "move":
-                        shutil.move(src_path, dest_path)
-                        self.log(f"🚚 Moved folder successfully: '{brand}'")
-                    else:
-                        shutil.copytree(src_path, dest_path)
-                        self.log(f"📋 Copied folder successfully: '{brand}'")
-                    
-                    success_count += 1
-                except Exception as e:
-                    self.log(f"❌ Error processing folder transfer for '{brand}': {str(e)}")
-            else:
-                self.log(f"🔎 Folder '{brand}' was not found in the selected Input directory path.")
-                skip_count += 1
-
-
-        self.log(f"✅ Transfer completed. Processed: {success_count} | Skipped/Not Found: {skip_count}")
-        QMessageBox.information(self, "Success", f"Folder operation complete!\nProcessed: {success_count}\nSkipped: {skip_count}")
 
 
 
@@ -1395,36 +1407,28 @@ class AnnotationWidget(QWidget):
         if not self.is_dirty:
             return False
         txt_path = os.path.splitext(self.image_path)[0] + '.txt'
-        if not self.annotations:
-            if os.path.exists(txt_path):
-                try:
-                    os.remove(txt_path)
-                    self.is_dirty = False
-                    owner = self.window()
-                    if hasattr(owner, "review_previews"):
-                        owner.review_previews.pop(_path_key(self.image_path), None)
-                    return True
-                except: return False
-            owner = self.window()
-            if hasattr(owner, "review_previews"):
-                owner.review_previews.pop(_path_key(self.image_path), None)
-            return False
+        # Every overwrite or removal is backed up first and recorded in the
+        # "manual edits" manifest, so it can be undone with Restore from Backup.
         try:
-            with open(txt_path, 'w') as f:
+            if not self.annotations:
+                changed = safety.safe_remove_label(txt_path)
+            else:
+                lines = []
                 for ann in self.annotations:
                     x_center = ((ann['x1'] + ann['x2']) / 2) / self.image_width
                     y_center = ((ann['y1'] + ann['y2']) / 2) / self.image_height
                     width = (ann['x2'] - ann['x1']) / self.image_width
                     height = (ann['y2'] - ann['y1']) / self.image_height
-                    f.write(f"{ann['class']} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}\n")
-            self.is_dirty = False
-            owner = self.window()
-            if hasattr(owner, "review_previews"):
-                owner.review_previews.pop(_path_key(self.image_path), None)
-            return True
-        except Exception as e:
-            print(f"Error saving: {e}")
+                    lines.append(f"{ann['class']} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}\n")
+                changed = safety.safe_write_label(txt_path, "".join(lines))
+        except OSError as e:
+            print(f"Error saving {txt_path}: {e}")
             return False
+        self.is_dirty = False
+        owner = self.window()
+        if hasattr(owner, "review_previews"):
+            owner.review_previews.pop(_path_key(self.image_path), None)
+        return changed
     
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1535,6 +1539,10 @@ class ImagePreviewDialog(QDialog):
         self.btn_cancel.clicked.connect(self.reject)
         button_layout.addWidget(self.btn_cancel)
         layout.addLayout(button_layout)
+        # Buttons must not steal keyboard focus, or A/D/X/C/S/Delete stop working.
+        for button in (self.btn_prev, self.btn_next, self.btn_add,
+                       self.btn_crop, self.btn_save, self.btn_cancel):
+            button.setFocusPolicy(Qt.NoFocus)
 
 
         self.info_label = QLabel("Click a box to select/move | A/D to Navigate | S to Save")
@@ -1554,7 +1562,9 @@ class ImagePreviewDialog(QDialog):
         self.scaled_height = 0
         self.offset_x = 0
         self.offset_y = 0
-        
+
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocus()
         self.load_image_context(self.current_index)
 
 
@@ -1836,12 +1846,16 @@ class ImagePreviewDialog(QDialog):
             w = int(min(full_img.width() - x, ann['x2'] - ann['x1']))
             h = int(min(full_img.height() - y, ann['y2'] - ann['y1']))
             
+            if w <= 0 or h <= 0:
+                raise ValueError("Crop area is empty")
             cropped = full_img.copy(x, y, w, h)
+            # Back up the original image (and label) before it is overwritten.
+            session = safety.edit_session()
+            session.backup(self.image_path)
             if cropped.save(self.image_path, quality=95):
+                session.mark_modified(self.image_path)
                 txt_path = os.path.splitext(self.image_path)[0] + ".txt"
-                if os.path.exists(txt_path):
-                    try: os.remove(txt_path)
-                    except: pass
+                safety.safe_remove_label(txt_path)
                 
                 if self.parent_widget:
                     self.parent_widget.load_image()
@@ -1945,7 +1959,7 @@ class AnnotationTool(QMainWindow):
         self.setMinimumSize(1100, 700)
         self.resize(1500, 940)
         self.setup_ui()
-        if DEFAULT_DATASET_PATH.is_dir():
+        if DEFAULT_DATASET_PATH is not None:
             self._load_main_directory(DEFAULT_DATASET_PATH)
     
     def setup_ui(self):
@@ -2146,7 +2160,7 @@ class AnnotationTool(QMainWindow):
     
     def open_brand_directory(self):
         start_path = str(
-            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH.is_dir()
+            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH is not None
             else (self.image_dir or Path.home())
         )
         dir_path = QFileDialog.getExistingDirectory(
@@ -2162,7 +2176,7 @@ class AnnotationTool(QMainWindow):
     
     def open_main_directory(self):
         start_path = str(
-            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH.is_dir() else Path.home()
+            DEFAULT_DATASET_PATH if DEFAULT_DATASET_PATH is not None else Path.home()
         )
         dir_path = QFileDialog.getExistingDirectory(
             self, "Select Main Folder (contains brand folders)", start_path
@@ -2348,23 +2362,26 @@ class AnnotationTool(QMainWindow):
 
 
         msg = f"Delete annotation for:\n{os.path.basename(selected_widgets[0].image_path)} ?" if len(selected_widgets) == 1 else f"Delete annotations for {len(selected_widgets)} selected images?"
-        reply = QMessageBox.question(self, "Delete Labels", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        msg += "\n\nLabel files are backed up and can be restored from the pipeline dialog."
+        reply = QMessageBox.question(self, "Delete Labels", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes: return
 
 
         deleted_count = 0
         for widget in selected_widgets:
             txt_path = os.path.splitext(widget.image_path)[0] + ".txt"
-            widget.clear_annotations()
+            widget.annotations = []
+            widget.is_dirty = False
             widget.selected = False
             self.review_previews.pop(_path_key(widget.image_path), None)
-            if os.path.exists(txt_path):
-                try:
-                    os.remove(txt_path)
+            try:
+                if safety.safe_remove_label(txt_path):
                     deleted_count += 1
-                except Exception as e: print(f"Error deleting {txt_path}: {e}")
+            except OSError as e:
+                print(f"Error deleting {txt_path}: {e}")
             widget.update()
-        self.status_bar.showMessage(f"Deleted {deleted_count} annotation files.")
+        self.status_bar.showMessage(
+            f"Deleted {deleted_count} annotation files (backed up: {safety.edit_session().manifest_path})")
 
 
     def delete_labels_small_images(self):
@@ -2399,10 +2416,10 @@ class AnnotationTool(QMainWindow):
         deleted_paths = set()
         for img_path, txt_path in targets:
             try:
-                os.remove(txt_path)
-                deleted_count += 1
-                deleted_paths.add(img_path)
-            except Exception as e:
+                if safety.safe_remove_label(txt_path):
+                    deleted_count += 1
+                    deleted_paths.add(img_path)
+            except OSError as e:
                 print(f"Error deleting {txt_path}: {e}")
                 fail_count += 1
 
@@ -2592,6 +2609,7 @@ class AnnotationTool(QMainWindow):
                 manifest = json.load(handle)
             brand_folder = Path(manifest["brand_folder"]).resolve()
             removed, preserved = 0, 0
+            session = safety.SafetySession("undo auto annotation")
             for entry in manifest.get("generated", []):
                 label_path = Path(entry["label_path"]).resolve()
                 if label_path.parent != brand_folder or not label_path.is_file():
@@ -2600,8 +2618,9 @@ class AnnotationTool(QMainWindow):
                 if _sha256_file(label_path) != entry["sha256"]:
                     preserved += 1
                     continue
-                label_path.unlink()
+                session.delete(label_path)
                 removed += 1
+            session.finish()
             self.review_previews.clear()
             if os.path.isdir(self.image_dir):
                 self.load_page()
@@ -2621,7 +2640,12 @@ class AnnotationTool(QMainWindow):
         self.status_bar.showMessage(f"Saved annotations for {saved_count} images")
     
     def clear_all_annotations(self):
-        reply = QMessageBox.question(self, 'Clear All', 'Are you sure you want to clear ALL annotations?', QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        reply = QMessageBox.question(
+            self, 'Clear All',
+            f'Clear the boxes on all {len(self.annotation_widgets)} images in this view?\n\n'
+            'Their label files will be removed when you save, switch brand or close. '
+            'Removed labels are backed up and can be restored.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             for widget in self.annotation_widgets: widget.clear_annotations()
             self.review_previews.clear()

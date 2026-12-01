@@ -2,6 +2,9 @@
 KEYWORD / FOLDER-NAME ANNOTATOR  v3 — maximum accuracy
 =======================================================
 
+Usage:
+    python auto_annotate.py <Products folder> [--output DIR] [--in-place [--overwrite]]
+
 Folder structure:
     Products/
         Hillbilly Hooch/   ← folder name = keyword
@@ -22,21 +25,31 @@ Match strategy (applied in order, stops at first success):
      gamma, bilateral, per-channel; repeat strategies 1-5 on each
 """
 
+import argparse
+import csv
 import re
 import itertools
+import sys
+from datetime import datetime
 from pathlib import Path
 
 import cv2
-import easyocr
 import numpy as np
 from rapidfuzz import fuzz
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from beviq.core import safety  # noqa: E402
+from beviq.core.image_io import read_image, write_image  # noqa: E402
+from beviq.core.settings import workspace_dir  # noqa: E402
 
 
 # ============================================================
 # CONFIG
 # ============================================================
 
-INPUT_ROOT = r"D:\New folder\20 -Augest - 26"
+# Input/output folders come from the command line, e.g.
+#   python auto_annotate.py "D:\Products"                 -> labels in a separate output folder
+#   python auto_annotate.py "D:\Products" --in-place      -> beside images, existing labels kept
 
 OCR_LANGUAGES = ["en"]
 USE_GPU = False
@@ -522,201 +535,195 @@ def draw_box(image, box, label, score_val):
 # MAIN
 # ============================================================
 
-def main():
-    input_root = Path(INPUT_ROOT)
-    if not input_root.exists():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="OCR keyword annotator: finds each brand-folder name on its images "
+                    "and writes YOLO labels. Original images and labels are never "
+                    "changed unless --in-place is given.")
+    parser.add_argument("input", help="Root folder containing one sub-folder per brand")
+    parser.add_argument("--output", help="Output folder (default: <workspace>/auto_annotate/"
+                                         "<input name>_<timestamp>)")
+    parser.add_argument("--in-place", action="store_true",
+                        help="Write labels next to the images. Existing labels are kept "
+                             "unless --overwrite is also given.")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="With --in-place: replace existing labels (each is backed up first)")
+    parser.add_argument("--write-empty", action="store_true",
+                        help="Also write empty label files for images where nothing was found")
+    parser.add_argument("--gpu", action="store_true", help="Run EasyOCR on the GPU")
+    parser.add_argument("--no-visuals", action="store_true", help="Skip annotated preview images")
+    return parser.parse_args(argv)
+
+
+def _class_list(input_root, class_folders):
+    """Use the dataset's classes.txt when present so class IDs never shift."""
+    classes_file = input_root / "classes.txt"
+    if classes_file.is_file():
+        names = [line.strip() for line in
+                 classes_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        return names, True
+    return [f.name for f in class_folders], False
+
+
+def ocr_image(reader, img, keyword):
+    """Run the primary pass plus preprocessing fallbacks. Returns (matches, variant)."""
+    h, w = img.shape[:2]
+    items = run_ocr(reader, img, OCR_CONFIDENCE, paragraph=False)
+    seen_texts = {it["text"] for it in items}
+    for it in run_ocr(reader, img, OCR_CONFIDENCE, paragraph=True):
+        if it["text"] not in seen_texts:
+            items.append(it)
+            seen_texts.add(it["text"])
+    matches = find_keyword(items, keyword, w, h)
+    if matches:
+        return matches, "original"
+    for variant_label, variant_img in preprocess_variants(img):
+        vh, vw = variant_img.shape[:2]
+        v_items = run_ocr(reader, variant_img, OCR_CONFIDENCE_FALLBACK, paragraph=False)
+        seen_v = {it["text"] for it in v_items}
+        for it in run_ocr(reader, variant_img, OCR_CONFIDENCE_FALLBACK, paragraph=True):
+            if it["text"] not in seen_v:
+                v_items.append(it)
+                seen_v.add(it["text"])
+        if vw != w or vh != h:
+            scale_boxes(v_items, w / vw, h / vh)
+        v_matches = find_keyword(v_items, keyword, w, h,
+                                 threshold=MATCH_THRESHOLD - 5,
+                                 partial_threshold=MATCH_THRESHOLD_PARTIAL - 5)
+        if v_matches:
+            return v_matches, variant_label
+    return [], "original"
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    input_root = Path(args.input)
+    if not input_root.is_dir():
         raise FileNotFoundError(f"Input folder not found:\n{input_root}")
+    if args.overwrite and not args.in_place:
+        raise SystemExit("--overwrite only applies together with --in-place")
 
-    visual_root = Path(str(input_root) + "_KEYWORD_VISUAL")
-    visual_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_root = Path(args.output) if args.output else (
+        workspace_dir() / "auto_annotate" / f"{input_root.name}_{stamp}")
+    output_root.mkdir(parents=True, exist_ok=True)
+    visual_root = output_root / "visuals"
+    session = safety.SafetySession("ocr auto annotate")
 
+    import easyocr  # imported here so the helpers above work without EasyOCR
     print("\nLoading EasyOCR …")
-    reader = easyocr.Reader(OCR_LANGUAGES, gpu=USE_GPU)
+    reader = easyocr.Reader(OCR_LANGUAGES, gpu=args.gpu)
     print("EasyOCR ready.\n")
 
-    # ---- discover class folders ----
-    class_folders = sorted(
-        [p for p in input_root.iterdir() if p.is_dir()],
-        key=lambda p: p.name.lower(),
-    )
+    class_folders = sorted([p for p in input_root.iterdir() if p.is_dir()],
+                           key=lambda p: p.name.lower())
     if not class_folders:
         raise RuntimeError("No class folders found.")
+    class_names, from_dataset = _class_list(input_root, class_folders)
+    class_to_id = {name: idx for idx, name in enumerate(class_names)}
+    classes_text = "\n".join(class_names) + "\n"
+    session.write_text(output_root / "classes.txt", classes_text)
+    if args.in_place and not from_dataset:
+        session.write_text(input_root / "classes.txt", classes_text)
 
-    class_names  = [f.name for f in class_folders]
-    class_to_id  = {name: idx for idx, name in enumerate(class_names)}
+    total_images = annotated = not_found = failed = preserved = skipped_class = 0
+    report_rows = []
 
-    # ---- classes.txt ----
-    classes_file = input_root / "classes.txt"
-    with open(classes_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(class_names) + "\n")
-
-    # ---- counters ----
-    total_images = annotated = not_found = failed = 0
-    report_rows  = []
-
-    # ================================================================
-    # PROCESS EVERY CLASS FOLDER
-    # ================================================================
     for class_folder in class_folders:
-        keyword  = class_folder.name
+        keyword = class_folder.name
+        if keyword not in class_to_id:
+            skipped_class += 1
+            print(f"SKIP folder '{keyword}': not listed in {input_root / 'classes.txt'}")
+            report_rows.append({"image": str(class_folder), "keyword": keyword,
+                                "status": "FOLDER NOT IN classes.txt", "boxes": 0, "variant": ""})
+            continue
         class_id = class_to_id[keyword]
-
         print("=" * 75)
         print(f"FOLDER / KEYWORD : {keyword}  (class {class_id})")
         print("=" * 75)
 
-        vis_class_dir = visual_root / keyword
-        vis_class_dir.mkdir(parents=True, exist_ok=True)
-
-        images = sorted(
-            [p for p in class_folder.rglob("*")
-             if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS],
-            key=lambda p: str(p).lower(),
-        )
-
+        images = sorted([p for p in class_folder.rglob("*")
+                         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS],
+                        key=lambda p: str(p).lower())
         for image_path in images:
             total_images += 1
-            print(f"\n  [{total_images}] {image_path.name}")
-
+            relative = image_path.relative_to(input_root)
+            txt_path = (image_path.with_suffix(".txt") if args.in_place
+                        else output_root / "labels" / relative.with_suffix(".txt"))
+            print(f"\n  [{total_images}] {relative}")
+            row = {"image": str(image_path), "keyword": keyword, "status": "",
+                   "boxes": 0, "variant": "", "label": str(txt_path)}
+            if args.in_place and txt_path.exists() and not args.overwrite:
+                preserved += 1
+                row["status"] = "EXISTING LABEL PRESERVED"
+                report_rows.append(row)
+                print("  existing label kept")
+                continue
             try:
-                img = cv2.imread(str(image_path))
+                img = read_image(image_path)
                 if img is None:
-                    print("  ERROR: cannot read image")
-                    failed += 1
-                    continue
-
+                    raise ValueError("cannot read image")
                 h, w = img.shape[:2]
-
-                # ---- primary OCR pass ----
-                items = run_ocr(reader, img, OCR_CONFIDENCE, paragraph=False)
-
-                # also run with paragraph=True and merge results
-                items_para = run_ocr(reader, img, OCR_CONFIDENCE, paragraph=True)
-                # deduplicate by text
-                seen_texts = {it["text"] for it in items}
-                for it in items_para:
-                    if it["text"] not in seen_texts:
-                        items.append(it)
-                        seen_texts.add(it["text"])
-
-                matches = find_keyword(items, keyword, w, h)
-                used_variant = "original"
-
-                # ---- preprocessing fallback passes ----
-                if not matches:
-                    for variant_label, variant_img in preprocess_variants(img):
-                        vh, vw = variant_img.shape[:2]
-
-                        v_items = run_ocr(reader, variant_img,
-                                          OCR_CONFIDENCE_FALLBACK, paragraph=False)
-                        # also paragraph pass on variant
-                        v_para = run_ocr(reader, variant_img,
-                                         OCR_CONFIDENCE_FALLBACK, paragraph=True)
-                        seen_v = {it["text"] for it in v_items}
-                        for it in v_para:
-                            if it["text"] not in seen_v:
-                                v_items.append(it)
-                                seen_v.add(it["text"])
-
-                        # scale boxes back to original dimensions if resized
-                        if vw != w or vh != h:
-                            scale_boxes(v_items, w / vw, h / vh)
-
-                        v_matches = find_keyword(v_items, keyword, w, h,
-                                                 threshold=MATCH_THRESHOLD - 5,
-                                                 partial_threshold=MATCH_THRESHOLD_PARTIAL - 5)
-                        if v_matches:
-                            matches    = v_matches
-                            used_variant = variant_label
-                            break
-
-                # ---- build annotation ----
-                txt_path         = image_path.parent / f"{image_path.stem}.txt"
+                matches, used_variant = ocr_image(reader, img, keyword)
                 annotation_lines = []
-                visual_img       = img.copy()
+                visual_img = img.copy()
+                for match in matches:
+                    x1, y1, x2, y2 = clamp_box(match["box"], w, h)
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    bw, bh = x2 - x1, y2 - y1
+                    annotation_lines.append(
+                        f"{class_id} {(x1 + bw / 2) / w:.6f} {(y1 + bh / 2) / h:.6f} "
+                        f"{bw / w:.6f} {bh / h:.6f}")
+                    draw_box(visual_img, (x1, y1, x2, y2), keyword, match["score"])
+                    print(f"  FOUND  '{match['matched_text']}'  "
+                          f"score={match['score']:.0f}  via={used_variant}")
 
-                if matches:
-                    for match in matches:
-                        x1, y1, x2, y2 = clamp_box(match["box"], w, h)
-                        if x2 <= x1 or y2 <= y1:
-                            continue
-
-                        bw = x2 - x1
-                        bh = y2 - y1
-                        cx = (x1 + bw / 2) / w
-                        cy = (y1 + bh / 2) / h
-                        bw /= w
-                        bh /= h
-
-                        annotation_lines.append(
-                            f"{class_id} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}"
-                        )
-                        draw_box(visual_img, (x1, y1, x2, y2),
-                                 keyword, match["score"])
-
-                        print(f"  FOUND  '{match['matched_text']}'  "
-                              f"score={match['score']:.0f}  via={used_variant}")
-
-                    if annotation_lines:
-                        annotated += 1
+                if annotation_lines:
+                    annotated += 1
+                    session.write_text(txt_path, "\n".join(annotation_lines) + "\n")
                 else:
                     not_found += 1
                     print("  NOT FOUND")
+                    if args.write_empty:
+                        session.write_text(txt_path, "")
 
-                # ---- write .txt beside original image ----
-                with open(txt_path, "w", encoding="utf-8") as f:
-                    if annotation_lines:
-                        f.write("\n".join(annotation_lines))
-
-                # ---- save visual ----
-                vis_path     = vis_class_dir / f"{image_path.stem}_annotated.jpg"
-                header_h     = 55
-                canvas       = cv2.copyMakeBorder(visual_img, header_h, 0, 0, 0,
-                                                  cv2.BORDER_CONSTANT, value=(30,30,30))
-                status_text  = ("FOUND" if annotation_lines else "NOT FOUND")
-                header_label = f"KEYWORD: {keyword} | {status_text}"
-                cv2.putText(canvas, header_label, (12, 37),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                            (0,255,0) if annotation_lines else (0,0,255),
-                            2, cv2.LINE_AA)
-                cv2.imwrite(str(vis_path), canvas,
-                            [cv2.IMWRITE_JPEG_QUALITY, 95])
-
-                report_rows.append((str(image_path), keyword,
-                                    status_text, len(annotation_lines), used_variant))
-
+                status_text = "FOUND" if annotation_lines else "NOT FOUND"
+                if not args.no_visuals:
+                    canvas = cv2.copyMakeBorder(visual_img, 55, 0, 0, 0,
+                                                cv2.BORDER_CONSTANT, value=(30, 30, 30))
+                    cv2.putText(canvas, f"KEYWORD: {keyword} | {status_text}", (12, 37),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                                (0, 255, 0) if annotation_lines else (0, 0, 255), 2, cv2.LINE_AA)
+                    write_image(visual_root / relative.parent /
+                                f"{image_path.stem}_annotated.jpg", canvas)
+                row.update(status=status_text, boxes=len(annotation_lines), variant=used_variant)
             except Exception as e:
                 failed += 1
                 print(f"  ERROR: {e}")
-                report_rows.append((str(image_path), keyword, "ERROR", 0, ""))
+                row["status"] = f"ERROR: {e}"
+            report_rows.append(row)
 
-    # ================================================================
-    # REPORT
-    # ================================================================
-    report_file = input_root / "keyword_annotation_report.txt"
-    with open(report_file, "w", encoding="utf-8") as f:
-        f.write("KEYWORD ANNOTATION REPORT v3\n")
-        f.write("=" * 75 + "\n\n")
-        f.write(f"Classes          : {len(class_names)}\n")
-        f.write(f"Images processed : {total_images}\n")
-        f.write(f"Annotated        : {annotated}\n")
-        f.write(f"Not found        : {not_found}\n")
-        f.write(f"Failed           : {failed}\n\n")
-        f.write("DETAILS\n" + "-" * 75 + "\n")
-        for row in report_rows:
-            f.write(f"{row[0]} | {row[1]} | {row[2]} | boxes={row[3]} | via={row[4]}\n")
-        f.write(f"\nVisual folder:\n{visual_root}\n")
+    session.finish()
+    report_csv = output_root / "report.csv"
+    with open(report_csv, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["image", "keyword", "status",
+                                                    "boxes", "variant", "label"])
+        writer.writeheader()
+        writer.writerows(report_rows)
 
     print("\n" + "=" * 75)
     print("DONE")
     print("=" * 75)
-    print(f"Images processed : {total_images}")
-    print(f"Annotated        : {annotated}")
-    print(f"Not found        : {not_found}")
-    print(f"Failed           : {failed}")
-    print(f"\nVisuals    : {visual_root}")
-    print(f"classes.txt: {classes_file}")
-    print(f"Report     : {report_file}")
+    print(f"Images processed   : {total_images}")
+    print(f"Annotated          : {annotated}")
+    print(f"Not found          : {not_found}")
+    print(f"Failed             : {failed}")
+    print(f"Existing kept      : {preserved}")
+    print(f"Folders not listed : {skipped_class}")
+    print(f"\nOutput     : {output_root}")
+    print(f"Report     : {report_csv}")
+    print(f"Undo       : {session.manifest_path}")
 
 
 if __name__ == "__main__":

@@ -8,10 +8,15 @@ from pathlib import Path
 from ultralytics import YOLO
 
 from annotation_core import (
+    AnnotationWidget,
+    ImagePreviewDialog,
+    SafeDatasetToolsMixin,
     detection_to_yolo_line,
     filter_detections,
     read_class_names,
 )
+from beviq.core import safety
+from beviq.core import settings as beviq_settings
 
 # PyQt5 UI Framework
 from PyQt5.QtWidgets import (
@@ -26,7 +31,7 @@ from PyQt5.QtGui import QPainter, QColor, QPixmap, QFont, QPen, QKeySequence, QI
 # ==============================================================================
 # PART 1: PIPELINE AUTOMATION CONTROL PANEL (Originally Gui_3.py)
 # ==============================================================================
-class PipelineControlDialog(QDialog):
+class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
     """
     Houses the automated pipeline operations converted to native PyQt5 layout
     to avoid running broken cross-framework event loops.
@@ -35,7 +40,7 @@ class PipelineControlDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Account360 AI Dataset Pipeline Control 🚀")
         self.resize(750, 750)
-        self.detected_model = "shape_detection_model_v8_30042026.pt"
+        self.detected_model = str(beviq_settings.crop_model_path())
         self.setup_ui()
 
     def setup_ui(self):
@@ -90,10 +95,10 @@ class PipelineControlDialog(QDialog):
         transfer_group = QGroupBox(" Folder Transfer Configuration ")
         trans_vbox = QVBoxLayout(transfer_group)
         self.radio_move = QRadioButton("Move Folders (Cut-Paste)")
-        self.radio_move.setChecked(True)
         self.radio_copy = QRadioButton("Copy Folders (Duplicate)")
-        trans_vbox.addWidget(self.radio_move)
+        self.radio_copy.setChecked(True)
         trans_vbox.addWidget(self.radio_copy)
+        trans_vbox.addWidget(self.radio_move)
         mid_layout.addWidget(transfer_group)
         
         layout.addLayout(mid_layout)
@@ -109,7 +114,7 @@ class PipelineControlDialog(QDialog):
         self.auto_confidence_entry = QLineEdit("0.35")
         auto_layout.addWidget(self.auto_confidence_entry, 0, 3)
 
-        self.auto_overwrite_checkbox = QCheckBox("Overwrite existing .txt labels")
+        self.auto_overwrite_checkbox = QCheckBox("Overwrite existing .txt labels (backed up first)")
         self.auto_overwrite_checkbox.setChecked(False)
         auto_layout.addWidget(self.auto_overwrite_checkbox, 1, 0, 1, 2)
         auto_layout.addWidget(QLabel("Name/symbol modes require model classes containing name/text or symbol/logo."), 1, 2, 1, 2)
@@ -127,15 +132,15 @@ class PipelineControlDialog(QDialog):
         action_group = QGroupBox(" Pipeline Execution Tools ")
         action_grid = QGridLayout(action_group)
         
-        btn_clean = QPushButton("1. Delete Bad Images")
+        btn_clean = QPushButton("1. Clean Dataset (preview → quarantine)")
         btn_clean.clicked.connect(self.run_cleanup)
         action_grid.addWidget(btn_clean, 0, 0)
 
-        btn_rename = QPushButton("2. Rename")
+        btn_rename = QPushButton("2. Rename (preview first)")
         btn_rename.clicked.connect(self.run_rename)
         action_grid.addWidget(btn_rename, 0, 1)
 
-        btn_sync = QPushButton("3. Correct Class IDs")
+        btn_sync = QPushButton("3. Correct Class IDs (preview first)")
         btn_sync.clicked.connect(self.run_class_sync)
         action_grid.addWidget(btn_sync, 1, 0)
 
@@ -151,7 +156,11 @@ class PipelineControlDialog(QDialog):
         btn_auto.setStyleSheet("background-color: #1976D2; color: white; font-weight: bold;")
         btn_auto.clicked.connect(self.run_auto_annotation)
         action_grid.addWidget(btn_auto, 3, 0, 1, 2)
-        
+
+        btn_restore = QPushButton("↩ Restore from Backup (undo an operation)")
+        btn_restore.clicked.connect(self.restore_from_backup)
+        action_grid.addWidget(btn_restore, 4, 0, 1, 2)
+
         layout.addWidget(action_group)
 
         # --- LOG SCREEN ---
@@ -181,171 +190,6 @@ class PipelineControlDialog(QDialog):
         QApplication.processEvents()
 
     # CORE LOGIC CONVERTED DIRECTLY FROM TKINTER METHODS
-    def run_cleanup(self):
-        src = self.src_entry.text().strip()
-        if not src:
-            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
-            return
-        self.log("▶ Starting Dataset Cleanup Operations...")
-        try:
-            total_deleted = 0
-            image_exts = {'.jpg', '.jpeg', '.png'}
-            allowed_exts = {'.jpg', '.jpeg', '.png', '.txt'}
-
-            for folder in os.listdir(src):
-                sub_dir = os.path.join(src, folder)
-                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
-                    continue
-
-                all_files = os.listdir(sub_dir)
-                for file in all_files:
-                    file_path = os.path.join(sub_dir, file)
-                    if not os.path.isfile(file_path):
-                        continue
-                    ext = Path(file).suffix.lower()
-
-                    if ext not in allowed_exts:
-                        if file != "classes.txt":
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed unsupported extension file: {file}")
-                            total_deleted += 1
-                            continue
-
-                    if ext == '.txt' and file != "classes.txt":
-                        if os.path.getsize(file_path) == 0:
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed 0KB text label: {file}")
-                            total_deleted += 1
-                            stem = Path(file).stem
-                            for img_ext in image_exts:
-                                potential_img = os.path.join(sub_dir, f"{stem}{img_ext}")
-                                if os.path.exists(potential_img):
-                                    os.remove(potential_img)
-                                    self.log(f"🗑️ Removed parent image of 0KB text file: {Path(potential_img).name}")
-                                    total_deleted += 1
-                            continue
-
-                remaining_files = os.listdir(sub_dir)
-                for file in remaining_files:
-                    file_path = os.path.join(sub_dir, file)
-                    if not os.path.isfile(file_path):
-                        continue
-                    ext = Path(file).suffix.lower()
-                    if ext in image_exts:
-                        stem = Path(file).stem
-                        matching_txt = os.path.join(sub_dir, f"{stem}.txt")
-                        has_labels_present = any(f.endswith('.txt') and f != "classes.txt" for f in remaining_files)
-                        if has_labels_present and not os.path.exists(matching_txt):
-                            os.remove(file_path)
-                            self.log(f"🗑️ Removed image lacking coordinate labels: {file}")
-                            total_deleted += 1
-
-            self.log(f"✅ Cleanup finished. Cleaned up {total_deleted} invalid/corrupted files.")
-            QMessageBox.information(self, "Success", f"Cleanup completed! Removed {total_deleted} files.")
-        except Exception as e:
-            self.log(f"❌ Error during cleanup: {str(e)}")
-
-    def run_rename(self):
-        src = self.src_entry.text().strip()
-        if not src:
-            QMessageBox.critical(self, "Error", "Please pick an Input Folder first!")
-            return
-        self.log("▶ Starting File Renaming Stage...")
-        try:
-            image_extensions = {'.jpg', '.jpeg', '.png'}
-            for folder in os.listdir(src):
-                sub_dir = os.path.join(src, folder)
-                if not os.path.isdir(sub_dir) or "classes.txt" in folder:
-                    continue
-                self.log(f"Processing directory: {folder}")
-                all_items = os.listdir(sub_dir)
-                images = [f for f in all_items if Path(f).suffix.lower() in image_extensions]
-                txts = {Path(f).stem: f for f in all_items if Path(f).suffix.lower() == '.txt' and f != "classes.txt"}
-                temp_renamed = []
-
-                for count, img_file in enumerate(images):
-                    img_path = os.path.join(sub_dir, img_file)
-                    img_stem = Path(img_file).stem
-                    temp_img_name = f"temp_{folder}_file_{count}{Path(img_file).suffix}"
-                    temp_img_path = os.path.join(sub_dir, temp_img_name)
-                    
-                    temp_txt_path = None
-                    txt_path = None
-                    if img_stem in txts:
-                        txt_file = txts[img_stem]
-                        txt_path = os.path.join(sub_dir, txt_file)
-                        temp_txt_name = f"temp_{folder}_file_{count}.txt"
-                        temp_txt_path = os.path.join(sub_dir, temp_txt_name)
-                    
-                    os.rename(img_path, temp_img_path)
-                    if txt_path and temp_txt_path:
-                        os.rename(txt_path, temp_txt_path)
-                    temp_renamed.append((temp_img_path, temp_txt_path, count))
-
-                for temp_img, temp_txt, idx in temp_renamed:
-                    final_img = os.path.join(sub_dir, f"{folder}_{idx}.jpg")
-                    os.rename(temp_img, final_img)
-                    if temp_txt:
-                        final_txt = os.path.join(sub_dir, f"{folder}_{idx}.txt")
-                        os.rename(temp_txt, final_txt)
-
-            self.log("✅ Dataset files renamed safely.")
-            QMessageBox.information(self, "Success", "File renaming completed successfully!")
-        except Exception as e:
-            self.log(f"❌ Error during Rename step: {str(e)}")
-
-    def run_class_sync(self):
-        src = self.src_entry.text().strip()
-        ref_class_file = self.class_entry.text().strip()
-        if not src or not ref_class_file or not os.path.exists(ref_class_file):
-            QMessageBox.critical(self, "Error", "Input path or Reference classes.txt file is missing!")
-            return
-        self.log("▶ Syncing Class Labels...")
-        try:
-            with open(ref_class_file, "r") as f:
-                class_name_list = f.read().strip().split("\n")
-            all_dirs = [d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))]
-            unmatched = []
-
-            for dir_name in all_dirs:
-                if dir_name not in class_name_list:
-                    unmatched.append(dir_name)
-                    continue
-                dir_path = os.path.join(src, dir_name)
-                dst_classes_path = os.path.join(dir_path, "classes.txt")
-                if os.path.exists(dst_classes_path):
-                    os.remove(dst_classes_path)
-                shutil.copy(ref_class_file, dst_classes_path)
-                new_id = class_name_list.index(dir_name)
-                
-                for filepath in glob.iglob(os.path.join(dir_path, '*.txt')):
-                    if filepath.lower().endswith("classes.txt"):
-                        continue
-                    with open(filepath, 'r') as file:
-                        lines = file.readlines()
-                    modified = False
-                    updated_lines = []
-                    for line in lines:
-                        parts = line.strip().split()
-                        if parts:
-                            parts[0] = str(new_id)
-                            modified = True
-                        updated_lines.append(" ".join(parts) + "\n")
-                    if modified:
-                        with open(filepath, 'w') as file:
-                            file.writelines(updated_lines)
-
-            if unmatched:
-                unmatched_path = os.path.join(src, "unmatched_folders.txt")
-                with open(unmatched_path, "w") as uf:
-                    uf.write("\n".join(unmatched))
-                self.log(f"⚠️ Unmatched brand names saved to: {unmatched_path}")
-
-            self.log(f"✅ Processed {len(all_dirs) - len(unmatched)} folders successfully.")
-            QMessageBox.information(self, "Success", "Label sync complete!")
-        except Exception as e:
-            self.log(f"❌ Error during Label adjustment step: {str(e)}")
-
     def run_yolo_cropping(self):
         src = self.src_entry.text().strip()
         dest = self.dest_entry.text().strip()
@@ -475,6 +319,7 @@ class PipelineControlDialog(QDialog):
             )
             processed = 0
             overwrite = self.auto_overwrite_checkbox.isChecked()
+            session = safety.SafetySession(f"yolo auto annotation {mode}")
 
             for brand_dir in brand_dirs:
                 brand_name = brand_dir.name
@@ -520,7 +365,8 @@ class PipelineControlDialog(QDialog):
                             report_rows.append(row)
                             continue
                         lines = [detection_to_yolo_line(detection, width, height, output_class_id) for detection in detections]
-                        txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                        # Existing labels (overwrite mode) are backed up first.
+                        session.write_text(txt_path, "\n".join(lines) + "\n")
                         counters["annotated"] += 1
                         row["status"] = "annotated"
                         row["detections"] = len(lines)
@@ -532,7 +378,11 @@ class PipelineControlDialog(QDialog):
                     if processed % 25 == 0 or processed == total_images:
                         self.log(f"Auto-annotation progress: {processed}/{total_images}")
 
-            report_path = src / "auto_annotation_report.csv"
+            session.finish()
+            report_dir = beviq_settings.workspace_dir() / "reports"
+            report_dir.mkdir(parents=True, exist_ok=True)
+            report_path = report_dir / f"{session.session_id}_auto_annotation_report.csv"
+            self.log(f"↩ Undo manifest: {session.manifest_path}")
             with report_path.open("w", newline="", encoding="utf-8") as report_file:
                 writer = csv.DictWriter(report_file, fieldnames=["brand", "image", "status", "detections", "mode"])
                 writer.writeheader()
@@ -545,621 +395,7 @@ class PipelineControlDialog(QDialog):
             self.log(f"❌ Auto-annotation failed: {exc}")
             QMessageBox.critical(self, "Auto-Annotation Error", str(exc))
 
-    def run_folder_transfer(self):
-        src = self.src_entry.text().strip()
-        dest = self.dest_entry.text().strip()
-        mode = "move" if self.radio_move.isChecked() else "copy"
-
-        if not src or not dest:
-            QMessageBox.critical(self, "Error", "Step 5 requires both Input (Source) and Output (Destination) paths!")
-            return
-
-        raw_text = self.brand_text_area.toPlainText().strip()
-        if not raw_text:
-            QMessageBox.critical(self, "Error", "Please paste or type at least one brand name in the Text box area!")
-            return
-
-        brands_to_process = [line.strip() for line in raw_text.split("\n") if line.strip()]
-        self.log(f"▶ Starting requested folder operations [{mode.upper()} mode] for {len(brands_to_process)} brand names...")
-
-        os.makedirs(dest, exist_ok=True)
-        success_count = 0
-        skip_count = 0
-
-        for brand in brands_to_process:
-            src_path = os.path.join(src, brand)
-            dest_path = os.path.join(dest, brand)
-
-            if os.path.exists(src_path) and os.path.isdir(src_path):
-                try:
-                    if os.path.exists(dest_path):
-                        self.log(f"⚠️ Destination already has folder '{brand}', skipping to protect override conflict...")
-                        skip_count += 1
-                        continue
-
-                    if mode == "move":
-                        shutil.move(src_path, dest_path)
-                        self.log(f"🚚 Moved folder successfully: '{brand}'")
-                    else:
-                        shutil.copytree(src_path, dest_path)
-                        self.log(f"📋 Copied folder successfully: '{brand}'")
-                    
-                    success_count += 1
-                except Exception as e:
-                    self.log(f"❌ Error processing folder transfer for '{brand}': {str(e)}")
-            else:
-                self.log(f"🔎 Folder '{brand}' was not found in the selected Input directory path.")
-                skip_count += 1
-
-        self.log(f"✅ Transfer completed. Processed: {success_count} | Skipped/Not Found: {skip_count}")
-        QMessageBox.information(self, "Success", f"Folder operation complete!\nProcessed: {success_count}\nSkipped: {skip_count}")
-
-
-# ==============================================================================
-# PART 2: CORE ANNOTATION INTERACTION CLASSES (Originally main_3.py)
-# ==============================================================================
-class AnnotationWidget(QWidget):
-    annotationChanged = pyqtSignal(str, list)
-    
-    def __init__(self, image_path, target_size=400, parent=None):
-        super().__init__(parent)
-        self.image_path = image_path
-        self.target_size = target_size
-        self.annotations = []
-        self.selected = False
-        
-        self.qpixmap = None
-        self.cached_pixmap = None
-        self.last_size = QSize()
-        
-        self.load_image()
-        self.load_annotations()
-        self.is_dirty = False
-        
-        self.setFixedSize(self.target_size, self.target_size)
-        self.setStyleSheet("border: 2px solid gray;")
-        self.setCursor(Qt.PointingHandCursor)
-        
-    def load_image(self):
-        try:
-            reader = QImageReader(self.image_path)
-            reader.setAutoTransform(True)
-            orig_size = reader.size()
-            self.image_width = orig_size.width()
-            self.image_height = orig_size.height()
-            
-            if self.image_width <= 0 or self.image_height <= 0:
-                return
-
-            max_dim = max(200, int(self.target_size * 1.5))
-            if self.image_width > max_dim or self.image_height > max_dim:
-                ratio = min(max_dim / self.image_width, max_dim / self.image_height)
-                load_size = QSize(int(self.image_width * ratio), int(self.image_height * ratio))
-                reader.setScaledSize(load_size)
-            
-            qimage = reader.read()
-            if qimage.isNull():
-                return
-            
-            self.qpixmap = QPixmap.fromImage(qimage)
-            self.cached_pixmap = None
-        except Exception as e:
-            print(f"Error loading image {self.image_path}: {e}")
-    
-    def load_annotations(self):
-        txt_path = os.path.splitext(self.image_path)[0] + '.txt'
-        self.annotations = []
-        
-        if os.path.exists(txt_path):
-            try:
-                with open(txt_path, 'r') as f:
-                    for line in f:
-                        parts = line.strip().split()
-                        if len(parts) >= 5:
-                            cls = parts[0]
-                            x_center = float(parts[1])
-                            y_center = float(parts[2])
-                            width = float(parts[3])
-                            height = float(parts[4])
-                            
-                            x1 = (x_center - width/2) * self.image_width
-                            y1 = (y_center - height/2) * self.image_height
-                            x2 = (x_center + width/2) * self.image_width
-                            y2 = (y_center + height/2) * self.image_height
-                            
-                            self.annotations.append({
-                                'class': cls,
-                                'x1': x1, 'y1': y1,
-                                'x2': x2, 'y2': y2
-                            })
-                self.is_dirty = False
-            except Exception as e:
-                print(f"Error loading annotations for {self.image_path}: {e}")
-        else:
-            self.is_dirty = False
-    
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            if hasattr(self, 'image_path') and self.parent():
-                main_window = self.window()
-                if hasattr(main_window, 'annotation_widgets') and main_window.annotation_widgets:
-                    widgets_list = main_window.annotation_widgets
-                    curr_idx = widgets_list.index(self)
-                    dialog = ImagePreviewDialog(widgets_list, curr_idx, main_window)
-                    dialog.exec_()
-        super().mouseDoubleClickEvent(event)
-
-    def save_annotations(self):
-        if not self.is_dirty:
-            return False
-        txt_path = os.path.splitext(self.image_path)[0] + '.txt'
-        if not self.annotations:
-            if os.path.exists(txt_path):
-                try:
-                    os.remove(txt_path)
-                    self.is_dirty = False
-                    return True
-                except: return False
-            return False
-        try:
-            with open(txt_path, 'w') as f:
-                for ann in self.annotations:
-                    x_center = ((ann['x1'] + ann['x2']) / 2) / self.image_width
-                    y_center = ((ann['y1'] + ann['y2']) / 2) / self.image_height
-                    width = (ann['x2'] - ann['x1']) / self.image_width
-                    height = (ann['y2'] - ann['y1']) / self.image_height
-                    f.write(f"{ann['class']} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}\n")
-            self.is_dirty = False
-            return True
-        except Exception as e:
-            print(f"Error saving: {e}")
-            return False
-    
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        if self.selected:
-            painter.fillRect(self.rect(), QColor(200, 230, 255))
-        else:
-            painter.fillRect(self.rect(), QColor(240, 240, 240))
-        
-        if self.qpixmap and not self.qpixmap.isNull():
-            if self.cached_pixmap is None or self.size() != self.last_size:
-                self.last_size = self.size()
-                self.cached_pixmap = self.qpixmap.scaled(
-                    self.width() - 4, self.height() - 4,
-                    Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            x = (self.width() - self.cached_pixmap.width()) // 2
-            y = (self.height() - self.cached_pixmap.height()) // 2
-            painter.drawPixmap(x, y, self.cached_pixmap)
-            self.draw_annotations(painter, x, y, self.cached_pixmap.width(), self.cached_pixmap.height())
-        
-        filename = os.path.basename(self.image_path)
-        painter.setPen(QColor(0, 0, 0))
-        painter.setFont(QFont('Arial', 8))
-        painter.drawText(5, 15, filename[:20] + ("..." if len(filename) > 20 else ""))
-        
-        if self.selected:
-            painter.setPen(QPen(QColor(0, 100, 255), 3))
-        else:
-            painter.setPen(QPen(QColor(150, 150, 150), 1))
-        painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
-    
-    def draw_annotations(self, painter, offset_x, offset_y, scaled_width, scaled_height):
-        for ann in self.annotations:
-            scale_x = scaled_width / self.image_width
-            scale_y = scaled_height / self.image_height
-            x1 = ann['x1'] * scale_x + offset_x
-            y1 = ann['y1'] * scale_y + offset_y
-            x2 = ann['x2'] * scale_x + offset_x
-            y2 = ann['y2'] * scale_y + offset_y
-            painter.setPen(QPen(QColor(0, 255, 0), 2))
-            painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
-            
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.selected = not self.selected
-            self.update()
-            self.annotationChanged.emit(self.image_path, self.annotations)
-        super().mousePressEvent(event)
-
-    def clear_annotations(self):
-        self.annotations = []
-        self.is_dirty = True
-        self.update()
-
-
-class ImagePreviewDialog(QDialog):
-    MAX_WIDTH = 1200
-    MAX_HEIGHT = 800
-
-    def __init__(self, widgets_list, current_index, parent=None):
-        super().__init__(parent)
-        self.widgets_list = widgets_list
-        self.current_index = current_index
-        self.setFixedSize(self.MAX_WIDTH + 20, self.MAX_HEIGHT + 130)
-
-        self.mode = "MOVE"
-        self.selected_idx = -1
-        self.drawing = False
-        self.start_pos = None
-        self.current_rect = None
-        self.handle_size = 12
-        self.active_handle = None
-        
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(5)
-        
-        button_layout = QHBoxLayout()
-        self.btn_prev = QPushButton("◀ Prev Image (A)")
-        self.btn_prev.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_prev.clicked.connect(self.prev_image)
-        button_layout.addWidget(self.btn_prev)
-        
-        self.btn_next = QPushButton("Next Image ▶ (D)")
-        self.btn_next.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_next.clicked.connect(self.next_image)
-        button_layout.addWidget(self.btn_next)
-        
-        button_layout.addSpacing(15)
-        self.btn_add = QPushButton("➕ Add Annotation (X)")
-        self.btn_add.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_add.clicked.connect(self.set_add_mode)
-        button_layout.addWidget(self.btn_add)
-        
-        self.btn_crop = QPushButton("✂️ Crop Image (C)")
-        self.btn_crop.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_crop.clicked.connect(self.set_crop_mode)
-        button_layout.addWidget(self.btn_crop)
-        
-        button_layout.addStretch()
-        self.btn_save = QPushButton("💾 Save & Exit (S)")
-        self.btn_save.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_save.clicked.connect(self.save_and_close)
-        self.btn_save.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 5px;")
-        button_layout.addWidget(self.btn_save)
-        
-        self.btn_cancel = QPushButton("❌ Cancel (Esc)")
-        self.btn_cancel.setFocusPolicy(Qt.NoFocus) # Focus lock bypass karein
-        self.btn_cancel.clicked.connect(self.reject)
-        button_layout.addWidget(self.btn_cancel)
-        layout.addLayout(button_layout)
-
-        self.info_label = QLabel("Click a box to select/move | A/D to Navigate | S to Save")
-        self.info_label.setAlignment(Qt.AlignCenter)
-        self.info_label.setStyleSheet("color: blue; font-weight: bold;")
-        layout.addWidget(self.info_label)
-
-        self.image_label = QLabel(self)
-        self.image_label.setFixedSize(self.MAX_WIDTH, self.MAX_HEIGHT)
-        self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setMouseTracking(True)
-        self.image_label.setStyleSheet("background-color: #eee; border: 1px solid #ccc;")
-        layout.addWidget(self.image_label, 0, Qt.AlignCenter)
-        
-        self.scaled_width = 0
-        self.scaled_height = 0
-        self.offset_x = 0
-        self.offset_y = 0
-        
-        self.load_image_context(self.current_index)
-
-        # Main window par focus hold karein taaki keyPressEvent bypass na ho
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setFocus()
-
-    def load_image_context(self, index):
-        self.current_index = index
-        self.parent_widget = self.widgets_list[self.current_index]
-        self.image_path = self.parent_widget.image_path
-        
-        self.setWindowTitle(f"Edit [{self.current_index + 1}/{len(self.widgets_list)}] - {os.path.basename(self.image_path)}")
-        
-        reader = QImageReader(self.image_path)
-        reader.setAutoTransform(True)
-        self.image_width = self.parent_widget.image_width
-        self.image_height = self.parent_widget.image_height
-        
-        if self.image_width > self.MAX_WIDTH or self.image_height > self.MAX_HEIGHT:
-            ratio = min(self.MAX_WIDTH / self.image_width, self.MAX_HEIGHT / self.image_height)
-            reader.setScaledSize(QSize(int(self.image_width * ratio), int(self.image_height * ratio)))
-        
-        hr_image = reader.read()
-        self.original_pixmap = QPixmap.fromImage(hr_image) if not hr_image.isNull() else self.parent_widget.qpixmap
-        self.annotations = [ann.copy() for ann in self.parent_widget.annotations]
-        
-        self.selected_idx = -1
-        self.drawing = False
-        self.current_rect = None
-        self.active_handle = None
-        self.mode = "MOVE"
-        self.info_label.setText(f"Loaded: {os.path.basename(self.image_path)} | Mode: MOVE")
-        
-        self.btn_prev.setEnabled(self.current_index > 0)
-        self.btn_next.setEnabled(self.current_index < len(self.widgets_list) - 1)
-        self.update_display()
-
-    def save_current_context_changes(self):
-        if self.parent_widget:
-            self.parent_widget.annotations = self.annotations
-            self.parent_widget.is_dirty = True
-            self.parent_widget.save_annotations()
-            self.parent_widget.update()
-
-    def next_image(self):
-        if self.current_index < len(self.widgets_list) - 1:
-            self.save_current_context_changes()
-            self.load_image_context(self.current_index + 1)
-
-    def prev_image(self):
-        if self.current_index > 0:
-            self.save_current_context_changes()
-            self.load_image_context(self.current_index - 1)
-
-    def set_add_mode(self):
-        self.mode = "ADD"
-        self.selected_idx = -1
-        self.info_label.setText("MODE: ADD - Drag mouse to create a new box")
-        self.update_display()
-
-    def set_crop_mode(self):
-        self.mode = "CROP"
-        self.selected_idx = -1
-        self.info_label.setText("MODE: CROP - Draw/Select area, then press SAVE to crop")
-        self.update_display()
-
-    def update_display(self):
-        if self.original_pixmap.isNull(): return
-        scaled = self.original_pixmap.scaled(self.MAX_WIDTH, self.MAX_HEIGHT, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        
-        self.scaled_width = scaled.width()
-        self.scaled_height = scaled.height()
-        self.offset_x = (self.MAX_WIDTH - self.scaled_width) // 2
-        self.offset_y = (self.MAX_HEIGHT - self.scaled_height) // 2
-
-        canvas = QPixmap(self.MAX_WIDTH, self.MAX_HEIGHT)
-        canvas.fill(QColor(240, 240, 240))
-        
-        painter = QPainter(canvas)
-        painter.drawPixmap(self.offset_x, self.offset_y, scaled)
-        
-        scale_x = self.scaled_width / self.image_width
-        scale_y = self.scaled_height / self.image_height
-        
-        for i, ann in enumerate(self.annotations):
-            x1 = ann['x1'] * scale_x + self.offset_x
-            y1 = ann['y1'] * scale_y + self.offset_y
-            x2 = ann['x2'] * scale_x + self.offset_x
-            y2 = ann['y2'] * scale_y + self.offset_y
-            
-            if i == self.selected_idx:
-                painter.setPen(QPen(QColor(255, 0, 0), 3))
-            else:
-                color = QColor(255, 165, 0) if self.mode == "CROP" else QColor(0, 255, 0)
-                painter.setPen(QPen(color, 2))
-            painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
-            
-            if i == self.selected_idx:
-                painter.setBrush(QColor(255, 255, 255))
-                painter.setPen(QPen(QColor(255, 0, 0), 1))
-                for pt in [QPoint(int(x1), int(y1)), QPoint(int(x2), int(y1)), QPoint(int(x1), int(y2)), QPoint(int(x2), int(y2))]:
-                    painter.drawRect(pt.x() - self.handle_size//2, pt.y() - self.handle_size//2, self.handle_size, self.handle_size)
-                painter.setBrush(Qt.NoBrush)
-            
-        if self.current_rect:
-            painter.setPen(QPen(QColor(0, 0, 255), 2, Qt.DashLine))
-            painter.drawRect(self.current_rect)
-        painter.end()
-        self.image_label.setPixmap(canvas)
-
-    def map_to_image(self, x, y):
-        img_x = (x - self.offset_x) * (self.image_width / self.scaled_width)
-        img_y = (y - self.offset_y) * (self.image_height / self.scaled_height)
-        return max(0, min(img_x, self.image_width)), max(0, min(img_y, self.image_height))
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_S: 
-            self.save_and_close()
-            event.accept()
-        elif event.key() == Qt.Key_D: 
-            self.next_image()
-            event.accept()
-        elif event.key() == Qt.Key_A: 
-            self.prev_image()
-            event.accept()
-        elif event.key() == Qt.Key_X: 
-            self.set_add_mode()
-            event.accept()
-        elif event.key() == Qt.Key_C: 
-            self.set_crop_mode()
-            event.accept()
-            
-        # -------------------------------------------------------------------
-        # INSTANT BOX DELETION WITHOUT SELECTION REQUIRED
-        # -------------------------------------------------------------------
-        elif event.key() in [Qt.Key_Delete, Qt.Key_Backspace]:
-            # Agar kisi box ko click karke select kiya hai toh use choose karein,
-            # warna automatic sabse latest/aakhri box ko target karein.
-            target_idx = self.selected_idx
-            if target_idx == -1 and len(self.annotations) > 0:
-                target_idx = len(self.annotations) - 1
-                
-            if target_idx != -1:
-                self.annotations.pop(target_idx)
-                
-                # Instant Sync logic background grid update ke liye
-                if self.parent_widget:
-                    self.parent_widget.annotations = [ann.copy() for ann in self.annotations]
-                    self.parent_widget.is_dirty = True
-                    self.parent_widget.update()
-                
-                self.selected_idx = -1
-                self.update_display()
-            event.accept()
-            
-        elif event.key() == Qt.Key_Escape: 
-            self.reject()
-            event.accept()
-        else:
-            super().keyPressEvent(event)
-
-    def get_handle_at(self, label_pos):
-        if self.selected_idx == -1: return None
-        scale_x = self.scaled_width / self.image_width
-        scale_y = self.scaled_height / self.image_height
-        ann = self.annotations[self.selected_idx]
-        x1, y1 = ann['x1'] * scale_x + self.offset_x, ann['y1'] * scale_y + self.offset_y
-        x2, y2 = ann['x2'] * scale_x + self.offset_x, ann['y2'] * scale_y + self.offset_y
-        
-        pts = {"TL": (x1, y1), "TR": (x2, y1), "BL": (x1, y2), "BR": (x2, y2)}
-        for name, (hx, hy) in pts.items():
-            if QRect(int(hx-self.handle_size), int(hy-self.handle_size), self.handle_size*2, self.handle_size*2).contains(label_pos):
-                return name
-        return None
-
-    def get_box_at(self, label_pos):
-        scale_x = self.scaled_width / self.image_width
-        scale_y = self.scaled_height / self.image_height
-        for i in range(len(self.annotations) - 1, -1, -1):
-            ann = self.annotations[i]
-            x1, y1 = ann['x1'] * scale_x + self.offset_x, ann['y1'] * scale_y + self.offset_y
-            x2, y2 = ann['x2'] * scale_x + self.offset_x, ann['y2'] * scale_y + self.offset_y
-            if QRect(int(x1-5), int(y1-5), int(x2-x1+10), int(y2-y1+10)).contains(label_pos):
-                return i
-        return -1
-
-    def mousePressEvent(self, event):
-        pos = event.pos()
-        label_pos = self.image_label.mapFrom(self, pos)
-        
-        handle = self.get_handle_at(label_pos)
-        if handle:
-            self.active_handle = handle
-            self.drawing = True
-            self.start_pos = label_pos
-            self.update_display()
-            return
-
-        box_hit = self.get_box_at(label_pos)
-        if box_hit != -1:
-            self.selected_idx = box_hit
-            self.drawing = True
-            self.start_pos = label_pos
-            self.active_handle = None
-            self.update_display()
-            return
-
-        if self.mode in ["ADD", "CROP"]:
-            self.drawing = True
-            self.start_pos = label_pos
-            self.current_rect = QRect(label_pos, QSize(0, 0))
-            self.selected_idx = -1
-        else:
-            self.selected_idx = -1
-        self.update_display()
-
-    def mouseMoveEvent(self, event):
-        pos = event.pos()
-        label_pos = self.image_label.mapFrom(self, pos)
-        
-        if not self.drawing:
-            if self.get_handle_at(label_pos): self.image_label.setCursor(Qt.SizeAllCursor)
-            elif self.get_box_at(label_pos) != -1: self.image_label.setCursor(Qt.OpenHandCursor)
-            elif self.mode in ["ADD", "CROP"]: self.image_label.setCursor(Qt.CrossCursor)
-            else: self.image_label.setCursor(Qt.ArrowCursor)
-
-        if not self.drawing: return
-        
-        if self.current_rect is not None:
-            cx = max(self.offset_x, min(label_pos.x(), self.offset_x + self.scaled_width))
-            cy = max(self.offset_y, min(label_pos.y(), self.offset_y + self.scaled_height))
-            self.current_rect = QRect(self.start_pos, QPoint(cx, cy)).normalized()
-        elif self.selected_idx != -1:
-            img_x, img_y = self.map_to_image(label_pos.x(), label_pos.y())
-            ann = self.annotations[self.selected_idx]
-            
-            if self.active_handle:
-                if "T" in self.active_handle: ann['y1'] = img_y
-                if "B" in self.active_handle: ann['y2'] = img_y
-                if "L" in self.active_handle: ann['x1'] = img_x
-                if "R" in self.active_handle: ann['x2'] = img_x
-            else:
-                dx = (label_pos.x() - self.start_pos.x()) * (self.image_width / self.scaled_width)
-                dy = (label_pos.y() - self.start_pos.y()) * (self.image_height / self.scaled_height)
-                
-                if ann['x1'] + dx < 0: dx = -ann['x1']
-                if ann['x2'] + dx > self.image_width: dx = self.image_width - ann['x2']
-                if ann['y1'] + dy < 0: dy = -ann['y1']
-                if ann['y2'] + dy > self.image_height: dy = self.image_height - ann['y2']
-                
-                ann['x1'] += dx; ann['x2'] += dx
-                ann['y1'] += dy; ann['y2'] += dy
-                self.start_pos = label_pos
-        self.update_display()
-
-    def mouseReleaseEvent(self, event):
-        if self.drawing:
-            if self.current_rect is not None:
-                if self.current_rect.width() > 5:
-                    x1, y1 = self.map_to_image(self.current_rect.x(), self.current_rect.y())
-                    x2, y2 = self.map_to_image(self.current_rect.x() + self.current_rect.width(), self.current_rect.y() + self.current_rect.height())
-                    new_ann = {'class':'0', 'x1':x1, 'y1':y1, 'x2':x2, 'y2':y2}
-                    if self.mode == "CROP": self.annotations = [new_ann]
-                    else: self.annotations.append(new_ann)
-                    self.selected_idx = len(self.annotations) - 1
-                    if self.mode == "ADD": self.mode = "MOVE"
-            
-            if self.selected_idx != -1 and self.selected_idx < len(self.annotations):
-                ann = self.annotations[self.selected_idx]
-                if ann['x1'] > ann['x2']: ann['x1'], ann['x2'] = ann['x2'], ann['x1']
-                if ann['y1'] > ann['y2']: ann['y1'], ann['y2'] = ann['y2'], ann['y1']
-            
-            self.drawing = False
-            self.active_handle = None
-            self.current_rect = None
-            self.update_display()
-
-    def save_and_close(self):
-        if self.mode == "CROP":
-            if self.selected_idx != -1: self.perform_crop()
-            else: QMessageBox.warning(self, "No Crop Area", "Please draw or select a crop area first.")
-        else:
-            self.save_current_context_changes()
-            self.accept()
-
-    def perform_crop(self):
-        ann = self.annotations[self.selected_idx]
-        try:
-            reader = QImageReader(self.image_path)
-            reader.setAutoTransform(True)
-            full_img = reader.read()
-            if full_img.isNull(): raise Exception("Load failed")
-
-            x, y = int(max(0, ann['x1'])), int(max(0, ann['y1']))
-            w = int(min(full_img.width() - x, ann['x2'] - ann['x1']))
-            h = int(min(full_img.height() - y, ann['y2'] - ann['y1']))
-            
-            cropped = full_img.copy(x, y, w, h)
-            if cropped.save(self.image_path, quality=95):
-                txt_path = os.path.splitext(self.image_path)[0] + ".txt"
-                if os.path.exists(txt_path):
-                    try: os.remove(txt_path)
-                    except: pass
-                
-                if self.parent_widget:
-                    self.parent_widget.load_image()
-                    self.parent_widget.load_annotations()
-                    self.parent_widget.update()
-                
-                self.original_pixmap = QPixmap.fromImage(cropped)
-                self.image_width = cropped.width()
-                self.image_height = cropped.height()
-                self.annotations = []
-                self.selected_idx = -1
-                self.set_add_mode()
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Crop failed: {e}")
+# AnnotationWidget and ImagePreviewDialog are shared with annotation_core.py.
 
 
 class AnnotationTool(QMainWindow):
@@ -1488,19 +724,20 @@ class AnnotationTool(QMainWindow):
             return
 
         msg = f"Delete annotation for:\n{os.path.basename(selected_widgets[0].image_path)} ?" if len(selected_widgets) == 1 else f"Delete annotations for {len(selected_widgets)} selected images?"
-        reply = QMessageBox.question(self, "Delete Labels", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        msg += "\n\nLabel files are backed up and can be restored from the pipeline dialog."
+        reply = QMessageBox.question(self, "Delete Labels", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes: return
 
         deleted_count = 0
         for widget in selected_widgets:
             txt_path = os.path.splitext(widget.image_path)[0] + ".txt"
-            widget.clear_annotations()
+            widget.annotations = []
+            widget.is_dirty = False
             widget.selected = False
-            if os.path.exists(txt_path):
-                try:
-                    os.remove(txt_path)
+            try:
+                if safety.safe_remove_label(txt_path):
                     deleted_count += 1
-                except Exception as e: print(f"Error deleting {txt_path}: {e}")
+            except OSError as e: print(f"Error deleting {txt_path}: {e}")
             widget.update()
         self.status_bar.showMessage(f"Deleted {deleted_count} annotation files.")
 
@@ -1532,10 +769,10 @@ class AnnotationTool(QMainWindow):
         deleted_paths = set()
         for img_path, txt_path in targets:
             try:
-                os.remove(txt_path)
-                deleted_count += 1
-                deleted_paths.add(img_path)
-            except Exception as e:
+                if safety.safe_remove_label(txt_path):
+                    deleted_count += 1
+                    deleted_paths.add(img_path)
+            except OSError as e:
                 print(f"Error deleting {txt_path}: {e}")
                 fail_count += 1
 
@@ -1551,7 +788,12 @@ class AnnotationTool(QMainWindow):
         self.status_bar.showMessage(f"Saved annotations for {saved_count} images")
     
     def clear_all_annotations(self):
-        reply = QMessageBox.question(self, 'Clear All', 'Are you sure you want to clear ALL annotations?', QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        reply = QMessageBox.question(
+            self, 'Clear All',
+            f'Clear the boxes on all {len(self.annotation_widgets)} images in this view?\n\n'
+            'Their label files will be removed when you save, switch brand or close. '
+            'Removed labels are backed up and can be restored.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             for widget in self.annotation_widgets: widget.clear_annotations()
             self.status_bar.showMessage("All annotations cleared")
