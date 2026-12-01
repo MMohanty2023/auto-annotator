@@ -1425,6 +1425,7 @@ class AnnotationWidget(QWidget):
             print(f"Error saving {txt_path}: {e}")
             return False
         self.is_dirty = False
+        self.is_preview = False
         owner = self.window()
         if hasattr(owner, "review_previews"):
             owner.review_previews.pop(_path_key(self.image_path), None)
@@ -1468,7 +1469,11 @@ class AnnotationWidget(QWidget):
             y1 = ann['y1'] * scale_y + offset_y
             x2 = ann['x2'] * scale_x + offset_x
             y2 = ann['y2'] * scale_y + offset_y
-            painter.setPen(QPen(QColor(0, 255, 0), 2))
+            if getattr(self, "is_preview", False):
+                # Unsaved weak match from Annotate for All: review before saving.
+                painter.setPen(QPen(QColor(249, 115, 22), 2, Qt.DashLine))
+            else:
+                painter.setPen(QPen(QColor(0, 255, 0), 2))
             painter.drawRect(int(x1), int(y1), int(x2 - x1), int(y2 - y1))
             
     def mousePressEvent(self, event):
@@ -2060,26 +2065,31 @@ class AnnotationTool(QMainWindow):
         self.clear_btn.clicked.connect(self.clear_all_annotations)
         toolbar.addWidget(self.clear_btn)
         
+        # Second row: selection, grid size, brand jump and label tools.
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(7)
+
         self.select_all_btn = QPushButton("✅ Select All")
         self.select_all_btn.clicked.connect(self.select_all_images)
         self.select_all_btn.setShortcut(QKeySequence.SelectAll)
-        toolbar.addWidget(self.select_all_btn)
+        row2.addWidget(self.select_all_btn)
 
 
         self.deselect_all_btn = QPushButton("🔲 Deselect All")
         self.deselect_all_btn.clicked.connect(self.deselect_all_images)
-        toolbar.addWidget(self.deselect_all_btn)
+        row2.addWidget(self.deselect_all_btn)
         
-        toolbar.addWidget(QLabel("Grid:"))
+        row2.addWidget(QLabel("Grid:"))
         self.grid_combo = QComboBox()
         self.grid_combo.addItems(["3x3", "4x4", "5x5", "6x6", "7x7", "8x8", "9x9", "10x10"])
         self.grid_combo.setCurrentText("6x6")
         self.grid_combo.currentTextChanged.connect(self.update_grid)
         self.grid_combo.setToolTip("Choose how many image cards are visible per row")
-        toolbar.addWidget(self.grid_combo)
+        row2.addWidget(self.grid_combo)
         
         self.brand_label = QLabel("Class: Brands")
-        toolbar.addWidget(self.brand_label)
+        row2.addWidget(self.brand_label)
         self.brand_combo = QComboBox()
         self.brand_combo.setEditable(True)
         self.brand_combo.setInsertPolicy(QComboBox.NoInsert)
@@ -2088,28 +2098,33 @@ class AnnotationTool(QMainWindow):
         self.brand_combo.setMinimumWidth(250)
         self.brand_combo.setToolTip("Jump directly to a brand folder")
         self.brand_combo.currentIndexChanged.connect(self.on_brand_combo_changed)
-        toolbar.addWidget(self.brand_combo)
+        row2.addWidget(self.brand_combo)
         
         self.brand_label.hide()
         self.brand_combo.hide()
-        toolbar.addStretch()
+        row2.addStretch()
         
         self.image_count_label = QLabel("Images: 0")
         self.image_count_label.setObjectName("muted")
-        toolbar.addWidget(self.image_count_label)
+        row2.addWidget(self.image_count_label)
         
         self.delete_labels_btn = QPushButton("❌ Delete Labels (Del)")
         self.delete_labels_btn.clicked.connect(self.delete_selected_labels)
         self.delete_labels_btn.setShortcut(QKeySequence.Delete)
-        toolbar.addWidget(self.delete_labels_btn)
+        row2.addWidget(self.delete_labels_btn)
 
 
         self.delete_small_labels_btn = QPushButton("🧹 Delete Labels (≤9KB)")
         self.delete_small_labels_btn.clicked.connect(self.delete_labels_small_images)
-        toolbar.addWidget(self.delete_small_labels_btn)
+        row2.addWidget(self.delete_small_labels_btn)
 
 
-        return toolbar
+        rows = QVBoxLayout()
+        rows.setSpacing(6)
+        toolbar.addStretch()
+        rows.addLayout(toolbar)
+        rows.addLayout(row2)
+        return rows
 
 
     def open_pipeline_dialog(self):
@@ -2278,6 +2293,7 @@ class AnnotationTool(QMainWindow):
                     annotation.copy()
                     for annotation in self.review_previews.get(_path_key(img_path), [])
                 ]
+                widget.is_preview = bool(widget.annotations)
             widget.annotationChanged.connect(self.on_widget_selected)
             self.annotation_widgets.append(widget)
             
@@ -2434,8 +2450,11 @@ class AnnotationTool(QMainWindow):
 
 
 
+    def _annotate_for_all_cancelled(self, reason):
+        self.status_bar.showMessage(f"Annotate for All not started: {reason}")
+
     def annotate_for_all(self):
-        """Transfer a saved reference annotation across the open brand folder."""
+        """Copy the reference image's box(es) onto the other images of this brand folder."""
         if not self.image_dir or not os.path.isdir(self.image_dir):
             QMessageBox.warning(self, "No Brand Folder", "Open a brand folder first.")
             return
@@ -2443,16 +2462,8 @@ class AnnotationTool(QMainWindow):
             QMessageBox.information(self, "Batch Running", "An annotation batch is already running.")
             return
 
-
-        mode, ok = QInputDialog.getItem(
-            self, "Annotate for All",
-            "Choose the target shown by your reference box:",
-            ["Name + Symbol", "Name Only", "Symbol Only"], 0, False
-        )
-        if not ok:
-            return
-
-
+        # 1. Reference image: the selected annotated image, the only annotated
+        #    image, or the user's choice.
         candidates = [
             w for w in self.annotation_widgets
             if w.annotations and os.path.isfile(w.image_path)
@@ -2460,35 +2471,74 @@ class AnnotationTool(QMainWindow):
         if not candidates:
             QMessageBox.warning(
                 self, "Reference Required",
-                "Manually annotate at least one box on a reference image, save "
-                "it, and try again. Name + Symbol can use multiple boxes."
+                "Annotate for All copies your box from one reference image to the "
+                "other images in this brand folder.\n\n"
+                "1. Double-click one image.\n"
+                "2. Press X and draw a box around the brand name/logo.\n"
+                "3. Press S to save, then click Annotate for All again."
             )
+            self._annotate_for_all_cancelled("no annotated reference image")
             return
-
-
-        if len(candidates) == 1:
+        selected = [w for w in candidates if w.selected]
+        if len(selected) == 1:
+            reference = selected[0]
+        elif len(candidates) == 1:
             reference = candidates[0]
-            chosen = os.path.basename(reference.image_path)
         else:
             names = [os.path.basename(w.image_path) for w in candidates]
             chosen, ok = QInputDialog.getItem(
                 self, "Choose Reference Image",
-                f"Select the manually annotated reference ({mode}):",
+                "Several images have boxes. Which one is the reference?\n"
+                "(Tip: select the reference image in the grid to skip this step.)",
                 names, 0, False
             )
             if not ok:
+                self._annotate_for_all_cancelled("cancelled")
                 return
             reference = candidates[names.index(chosen)]
+        chosen = os.path.basename(reference.image_path)
+
+        # 2. Which images still need labels? Existing labels are never overwritten.
+        image_exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+        targets = [
+            p for p in sorted(Path(self.image_dir).iterdir())
+            if p.is_file() and p.suffix.lower() in image_exts
+            and p.resolve() != Path(reference.image_path).resolve()
+        ]
+        unlabeled = [p for p in targets if not p.with_suffix(".txt").exists()]
+        if not unlabeled:
+            QMessageBox.information(
+                self, "Nothing to Annotate",
+                f"All {len(targets)} other image(s) in this folder already have label "
+                "files, and existing labels are never overwritten.\n\n"
+                "To re-annotate some images, select them and use 'Delete Labels' "
+                "first (deleted labels are backed up)."
+            )
+            self._annotate_for_all_cancelled("every other image already has a label")
+            return
+
+        # 3. What does the reference box show?
+        mode, ok = QInputDialog.getItem(
+            self, "Annotate for All",
+            f"Reference: {chosen} ({len(reference.annotations)} box(es))\n"
+            "What does the reference box contain?",
+            ["Name + Symbol", "Name Only", "Symbol Only"], 0, False
+        )
+        if not ok:
+            self._annotate_for_all_cancelled("cancelled")
+            return
         reference.save_annotations()
         reference_annotations = annotations_for_mode(reference.annotations, mode)
         if not reference_annotations:
             QMessageBox.warning(
-                self, "Reference Annotation Required",
-                f"{mode} ke liye reference image par sahi target ka box draw karein. "
-                "Name + Symbol mode mein multiple boxes automatically combine honge."
+                self, "Reference Box Problem",
+                f"'{mode}' needs exactly ONE valid box on {chosen} "
+                f"(it has {len(reference.annotations)}).\n\n"
+                "Keep one box around the target (delete extra boxes with Delete), "
+                "or choose 'Name + Symbol', which combines several boxes."
             )
+            self._annotate_for_all_cancelled("reference box does not fit the chosen mode")
             return
-
 
         report_directory = Path(__file__).resolve().parent / "validation_reports"
         try:
@@ -2499,36 +2549,26 @@ class AnnotationTool(QMainWindow):
                 f"Could not create the report folder: {error}"
             )
             return
-        default_report = report_directory / (
+        report_path = str(report_directory / (
             f"{Path(self.image_dir).name}annotate_for_all"
             f"{time.strftime('%Y%m%d_%H%M%S')}_"
             f"{int(time.time() * 1000) % 1000:03d}.csv"
-        )
-        report_path = str(default_report)
-
+        ))
 
         reply = QMessageBox.question(
-            self, "Confirm Auto Annotation",
-            f"Use reference-guided visual matching for {mode} on the remaining "
-            f"images in '{Path(self.image_dir).name}'?\n\n"
-            f"Reference: {chosen}\n"
-            f"Auto-save alignment score: "
-            f"{EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE:.2f}\n\n"
-            "The match score is not a detection probability. Existing label files "
-            "will never be overwritten; weaker matches will be previewed only. "
-            "Review every generated box before using these labels.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            self, "Start Annotate for All?",
+            f"Copy the {mode} box from {chosen} to {len(unlabeled)} unlabeled image(s) "
+            f"in '{Path(self.image_dir).name}'?\n\n"
+            f"• Matches scoring ≥ {EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE:.2f} are saved.\n"
+            "• Weaker matches are shown as previews only (not saved).\n"
+            f"• {len(targets) - len(unlabeled)} image(s) with existing labels are skipped.\n"
+            "• 'Undo Last Auto Annotation' removes everything this run creates.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
         )
         if reply != QMessageBox.Yes:
+            self._annotate_for_all_cancelled("cancelled")
             return
 
-
-        image_exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
-        targets = [
-            p for p in sorted(Path(self.image_dir).iterdir())
-            if p.is_file() and p.suffix.lower() in image_exts
-            and p.resolve() != Path(reference.image_path).resolve()
-        ]
         self.annotate_all_btn.setEnabled(False)
         self.status_bar.showMessage("Annotate for All: matching reference image...")
         self.batch_worker = AnnotationBatchWorker(
@@ -2578,7 +2618,9 @@ class AnnotationTool(QMainWindow):
             f"Missing detections: {counts['missing']}\n"
             f"Failed images: {counts['failed']}\n"
             f"Processing time: {result['processing_seconds']:.1f} seconds\n\n"
-            f"CSV report: {result['report_path']}\n"
+            f"CSV report: {result['report_path']}\n\n"
+            "Green boxes were saved. Dashed orange boxes are weak matches that are "
+            "NOT saved yet: double-click the image, fix the box and press S to keep it.\n"
             "Review generated boxes before using these labels for training."
         )
         self.status_bar.showMessage(
