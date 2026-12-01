@@ -11,6 +11,7 @@ from annotation_core import (
     AnnotationWidget,
     ImagePreviewDialog,
     SafeDatasetToolsMixin,
+    _default_crop_model,
     detection_to_yolo_line,
     filter_detections,
     read_class_names,
@@ -79,6 +80,13 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
         btn_auto_model = QPushButton("Browse")
         btn_auto_model.clicked.connect(lambda: self.browse_model(self.auto_model_entry))
         path_layout.addWidget(btn_auto_model, 3, 2)
+
+        path_layout.addWidget(QLabel("Cropping Model (.pt):"), 4, 0)
+        self.crop_model_entry = QLineEdit(str(_default_crop_model()))
+        path_layout.addWidget(self.crop_model_entry, 4, 1)
+        btn_crop_model = QPushButton("Browse")
+        btn_crop_model.clicked.connect(self._browse_crop_model)
+        path_layout.addWidget(btn_crop_model, 4, 2)
         
         layout.addWidget(path_group)
 

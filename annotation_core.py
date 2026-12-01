@@ -1227,10 +1227,19 @@ class SafeDatasetToolsMixin:
         )
 
     # ------------------------------------------------------------- cropping
+    def _browse_crop_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select YOLO model for cropping", "",
+                                              "YOLO model (*.pt)")
+        if path:
+            self.crop_model_entry.setText(os.path.normpath(path))
+            settings = beviq_settings.load_settings()
+            settings["crop_model_path"] = os.path.normpath(path)
+            beviq_settings.save_settings(settings)
+
     def _crop_model_path(self):
         """Return a usable cropping model path, asking the user to pick one if needed."""
         entry = getattr(self, "crop_model_entry", None)
-        raw = entry.text().strip() if entry is not None else str(beviq_settings.crop_model_path())
+        raw = entry.text().strip() if entry is not None else str(_default_crop_model())
         if raw and os.path.isfile(raw):
             return raw
         QMessageBox.information(
@@ -1242,6 +1251,7 @@ class SafeDatasetToolsMixin:
         path, _ = QFileDialog.getOpenFileName(self, "Select YOLO model for cropping", start,
                                               "YOLO model (*.pt)")
         if not path:
+            self.log("⚠️ Cropping cancelled: no YOLO model selected.")
             return None
         settings = beviq_settings.load_settings()
         settings["crop_model_path"] = os.path.normpath(path)
@@ -1492,15 +1502,6 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
         self.log_text.setStyleSheet("background-color: #1e1e1e; color: #a9b7c6; font-family: Consolas; font-size: 11px;")
         layout.addWidget(self.log_text)
 
-
-    def _browse_crop_model(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select YOLO model for cropping", "",
-                                              "YOLO model (*.pt)")
-        if path:
-            self.crop_model_entry.setText(os.path.normpath(path))
-            settings = beviq_settings.load_settings()
-            settings["crop_model_path"] = os.path.normpath(path)
-            beviq_settings.save_settings(settings)
 
     def browse_path(self, target_entry, is_dir=True):
         if is_dir:
