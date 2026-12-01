@@ -25,6 +25,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSignal, QRect, QPoint, QThread
 from PyQt5.QtGui import QPainter, QColor, QPixmap, QFont, QPen, QKeySequence, QImageReader
 
 from beviq.core import dataset_ops, safety
+from beviq.core.image_io import read_image
 from beviq.core import settings as beviq_settings
 
 
@@ -32,6 +33,9 @@ from beviq.core import settings as beviq_settings
 # environment variable. None when unset or missing.
 DEFAULT_DATASET_PATH = beviq_settings.default_dataset_path()
 EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE = 0.5
+# Template matching without a geometric (feature) alignment is less reliable:
+# on Bacardi_6 it scored 0.55-0.58 on the wrong place, so require more to auto-save.
+FALLBACK_MATCH_AUTO_SAVE_SCORE = 0.70
 YOLO = None
 
 
@@ -407,19 +411,18 @@ def _reference_region(reference_gray, annotation):
     return template, (x1 - crop_x1, y1 - crop_y1, x2 - crop_x1, y2 - crop_y1)
 
 
-def _match_reference_region(reference_gray, target_gray, annotation):
+def _match_reference_region(reference_gray, target_gray, annotation, scale_range=(0.20, 2.5)):
+    """Multi-scale template match. Returns (box, score, scale) or (None, 0.0, None)."""
     prepared = _reference_region(reference_gray, annotation)
     if prepared is None:
-        return None, 0.0
+        return None, 0.0, None
     template, relative_box = prepared
     target_height, target_width = target_gray.shape[:2]
-    best_score = -1.0
-    best_box = None
-    # The same brand can appear on a full poster as well as on a small bottle
-    # label.  A fixed lower bound of 0.45 misses the small logo and then the
-    # best remaining match is often the whole label or a medallion.  Search
-    # logarithmically so small and large package presentations are both tested.
-    for scale in np.geomspace(0.20, 2.5, 26):
+    best_score, best_box, best_scale = -1.0, None, None
+    low, high = scale_range
+    if high <= low:
+        return None, 0.0, None
+    for scale in np.geomspace(low, high, 26):
         scaled_width = max(3, int(round(template.shape[1] * scale)))
         scaled_height = max(3, int(round(template.shape[0] * scale)))
         if scaled_width > target_width or scaled_height > target_height:
@@ -430,7 +433,7 @@ def _match_reference_region(reference_gray, target_gray, annotation):
         result = cv2.matchTemplate(target_gray, scaled_template, cv2.TM_CCOEFF_NORMED)
         _, score, _, location = cv2.minMaxLoc(result)
         if score > best_score:
-            best_score = float(score)
+            best_score, best_scale = float(score), float(scale)
             x1, y1, x2, y2 = relative_box
             best_box = {
                 "class": annotation.get("class", "0"),
@@ -442,11 +445,11 @@ def _match_reference_region(reference_gray, target_gray, annotation):
     if best_box is None or not _box_is_plausible(
             best_box["x1"], best_box["y1"], best_box["x2"], best_box["y2"],
             target_width, target_height):
-        return None, 0.0
+        return None, 0.0, None
     for key, limit in (("x1", target_width), ("x2", target_width),
                        ("y1", target_height), ("y2", target_height)):
         best_box[key] = max(0.0, min(float(limit), best_box[key]))
-    return best_box, max(0.0, best_score)
+    return best_box, max(0.0, best_score), best_scale
 
 
 def _find_reference_homography(reference_gray, target_gray):
@@ -489,10 +492,30 @@ def _find_reference_homography(reference_gray, target_gray):
     )
 
 
+def _union_box(annotations):
+    return {
+        "class": annotations[0].get("class", "0"),
+        "x1": min(float(a["x1"]) for a in annotations),
+        "y1": min(float(a["y1"]) for a in annotations),
+        "x2": max(float(a["x2"]) for a in annotations),
+        "y2": max(float(a["y2"]) for a in annotations),
+    }
+
+
 def transfer_annotations_by_visual_alignment(reference_image, target_image, annotations):
-    """Transfer reference boxes using homography, then multi-scale matching."""
-    reference = cv2.imread(str(reference_image))
-    target = cv2.imread(str(target_image))
+    """Transfer every reference box (kept separate) to a target image.
+
+    1. Feature alignment (ORB + RANSAC homography): one geometric transform
+       moves all boxes together, so a name box and a symbol box keep their
+       relative layout.
+    2. Fallback: multi-scale template match of the region covering ALL boxes
+       (a larger template gives far fewer false matches than a small logo),
+       restricted to scales consistent with the two image sizes. Each box
+       keeps its position inside that region.
+    A partial result is never returned: either every box transfers or none.
+    """
+    reference = read_image(reference_image)
+    target = read_image(target_image)
     if reference is None or target is None:
         return [], 0.0, "image could not be decoded"
     if not annotations:
@@ -500,48 +523,46 @@ def transfer_annotations_by_visual_alignment(reference_image, target_image, anno
     reference_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
     target_gray = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
     target_height, target_width = target.shape[:2]
-    fallback_boxes = []
-    fallback_scores = []
-    fallback_reason = ""
-    for annotation in annotations:
-        box, match_score = _match_reference_region(
-            reference_gray, target_gray, annotation
-        )
-        if box is None:
-            fallback_reason = "fallback match failed"
-            break
-        fallback_boxes.append(tighten_annotation_box(target, box))
-        fallback_scores.append(match_score)
-    fallback_score = min(fallback_scores) if fallback_scores else 0.0
-    if (fallback_boxes and len(fallback_boxes) == len(annotations)
-            and fallback_score >= 0.55):
-        return fallback_boxes, fallback_score, (
-            f"fallback multi-scale match; score {fallback_score:.0%}"
-        )
+    reference_height, reference_width = reference.shape[:2]
 
-    homography, score, reason = _find_reference_homography(
-        reference_gray, target_gray
-    )
+    homography, score, reason = _find_reference_homography(reference_gray, target_gray)
     if homography is not None:
         projected = [
             project_annotation_box(annotation, homography, target_width, target_height)
             for annotation in annotations
         ]
         if all(projected):
-            projected = [tighten_annotation_box(target, box) for box in projected]
-            return projected, score, reason
-    # Never save a partial Name + Symbol result.  A partial result is more
-    # dangerous than a review item because it looks complete in the grid.
-    if len(fallback_boxes) != len(annotations):
-        return [], 0.0, (
-            f"not all reference boxes matched; {len(fallback_boxes)} of "
-            f"{len(annotations)} boxes matched ({reason})"
-        )
-    if not fallback_boxes:
-        return [], 0.0, f"{fallback_reason or 'fallback match failed'}: {reason}"
-    return fallback_boxes, fallback_score, (
-        f"fallback multi-scale match after {reason}; "
-        f"score {fallback_score:.0%}"
+            return [tighten_annotation_box(target, box) for box in projected], score, reason
+        reason = f"{reason}, but a projected box fell outside the image"
+
+    # Expected size change between the two images; allow a generous band
+    # around it so a logo on a small bottle shot can still be found.
+    expected = float(np.sqrt((target_width * target_height)
+                             / max(1.0, reference_width * reference_height)))
+    scale_range = (max(0.15, expected * 0.4), min(4.0, expected * 2.5))
+    region = _union_box(annotations)
+    match, match_score, scale = _match_reference_region(
+        reference_gray, target_gray, region, scale_range)
+    if match is None:
+        return [], 0.0, f"no plausible match ({reason})"
+    boxes = []
+    for annotation in annotations:
+        box = {
+            "class": annotation.get("class", "0"),
+            "x1": match["x1"] + (float(annotation["x1"]) - region["x1"]) * scale,
+            "y1": match["y1"] + (float(annotation["y1"]) - region["y1"]) * scale,
+            "x2": match["x1"] + (float(annotation["x2"]) - region["x1"]) * scale,
+            "y2": match["y1"] + (float(annotation["y2"]) - region["y1"]) * scale,
+        }
+        for key, limit in (("x1", target_width), ("x2", target_width),
+                           ("y1", target_height), ("y2", target_height)):
+            box[key] = max(0.0, min(float(limit), box[key]))
+        if not _box_is_plausible(box["x1"], box["y1"], box["x2"], box["y2"],
+                                 target_width, target_height):
+            return [], 0.0, f"matched region gives an implausible box ({reason})"
+        boxes.append(tighten_annotation_box(target, box) if len(annotations) == 1 else box)
+    return boxes, match_score, (
+        f"fallback multi-scale match after {reason}; score {match_score:.0%}"
     )
 
 
@@ -607,29 +628,28 @@ def annotations_to_yolo_label_text(annotations, image_width, image_height,
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def annotations_for_mode(annotations, mode):
-    """Prepare the manually drawn reference as the requested single target box."""
-    valid = [item for item in annotations if _box_is_plausible(
-        float(item.get("x1", 0)), float(item.get("y1", 0)),
-        float(item.get("x2", 0)), float(item.get("y2", 0)),
-        max(float(item.get("x2", 0)), 1.0),
-        max(float(item.get("y2", 0)), 1.0),
-    )]
-    if not valid:
-        return []
+def annotations_for_mode(annotations, mode, image_size=None):
+    """Validate the reference boxes for the chosen mode.
+
+    * Name + Symbol: one or more boxes, each kept SEPARATE (never merged).
+    * Name Only / Symbol Only: exactly one box.
+    ``image_size`` = (width, height) of the reference image, used for the
+    plausibility check.
+    """
+    def plausible(item):
+        x1, y1 = float(item.get("x1", 0)), float(item.get("y1", 0))
+        x2, y2 = float(item.get("x2", 0)), float(item.get("y2", 0))
+        if image_size:
+            width, height = image_size
+        else:
+            width = max(x2, 1.0) / 0.9
+            height = max(y2, 1.0) / 0.9
+        return _box_is_plausible(x1, y1, x2, y2, float(width), float(height))
+
+    valid = [item.copy() for item in annotations if plausible(item)]
     if mode == "Name + Symbol":
-        # The requested YOLO output is one class-0 box, not two boxes.  If a
-        # user drew name and symbol separately, union them before transfer.
-        return [{
-            "class": valid[0].get("class", "0"),
-            "x1": min(float(item["x1"]) for item in valid),
-            "y1": min(float(item["y1"]) for item in valid),
-            "x2": max(float(item["x2"]) for item in valid),
-            "y2": max(float(item["y2"]) for item in valid),
-        }]
-    if len(valid) != 1:
-        return []
-    return [valid[0].copy()]
+        return valid
+    return valid if len(valid) == 1 else []
 
 
 class AnnotationBatchWorker(QThread):
@@ -779,7 +799,10 @@ class AnnotationBatchWorker(QThread):
                         if self.use_reference_transfer:
                             confidence = min(item[0] for item in candidates)
                         row["confidence"] = f"{confidence:.6f}"
-                        if confidence < self.confidence_threshold:
+                        threshold = self.confidence_threshold
+                        if self.use_reference_transfer and inference_reason.startswith("fallback"):
+                            threshold = max(threshold, FALLBACK_MATCH_AUTO_SAVE_SCORE)
+                        if confidence < threshold:
                             counts["low_confidence"] += 1
                             previews[_path_key(path)] = selected_annotations
                             row["annotation_status"] = "low_confidence"
@@ -2157,6 +2180,13 @@ class AnnotationTool(QMainWindow):
         self.deselect_all_btn = QPushButton("🔲 Deselect All")
         self.deselect_all_btn.clicked.connect(self.deselect_all_images)
         row2.addWidget(self.deselect_all_btn)
+
+        self.accept_previews_btn = QPushButton("✔ Accept Previews")
+        self.accept_previews_btn.setToolTip(
+            "Save the dashed orange (weak-match) boxes on the SELECTED images "
+            "after you have checked that they are correct")
+        self.accept_previews_btn.clicked.connect(self.accept_selected_previews)
+        row2.addWidget(self.accept_previews_btn)
         
         row2.addWidget(QLabel("Grid:"))
         self.grid_combo = QComboBox()
@@ -2448,6 +2478,27 @@ class AnnotationTool(QMainWindow):
         self.status_bar.showMessage("Deselected all images.")
 
 
+    def accept_selected_previews(self):
+        """Save checked weak-match previews on the selected images (human approval)."""
+        selected = [w for w in self.annotation_widgets if w.selected]
+        previews = [w for w in selected if getattr(w, "is_preview", False) and w.annotations]
+        if not previews:
+            QMessageBox.information(
+                self, "Accept Previews",
+                "Select one or more images whose dashed orange boxes are correct, "
+                "then click Accept Previews.")
+            return
+        saved = 0
+        for widget in previews:
+            widget.is_dirty = True
+            if widget.save_annotations():
+                saved += 1
+            widget.selected = False
+            widget.update()
+        self.status_bar.showMessage(
+            f"Accepted {saved} preview(s) as labels "
+            f"({len(selected) - len(previews)} selected image(s) had no preview).")
+
     def delete_selected_labels(self):
         selected_widgets = [w for w in self.annotation_widgets if w.selected]
         if not selected_widgets:
@@ -2618,20 +2669,24 @@ class AnnotationTool(QMainWindow):
             self, "Annotate for All",
             f"Reference: {chosen} ({len(reference.annotations)} box(es))\n"
             "What does the reference box contain?",
-            ["Name + Symbol", "Name Only", "Symbol Only"], 0, False
+            ["Name + Symbol (one box per item, kept separate)", "Name Only",
+             "Symbol Only"], 0, False
         )
         if not ok:
             self._annotate_for_all_cancelled("cancelled")
             return
+        mode = mode.split(" (")[0]
         reference.save_annotations()
-        reference_annotations = annotations_for_mode(reference.annotations, mode)
+        reference_annotations = annotations_for_mode(
+            reference.annotations, mode,
+            (reference.image_width, reference.image_height))
         if not reference_annotations:
             QMessageBox.warning(
                 self, "Reference Box Problem",
                 f"'{mode}' needs exactly ONE valid box on {chosen} "
                 f"(it has {len(reference.annotations)}).\n\n"
                 "Keep one box around the target (delete extra boxes with Delete), "
-                "or choose 'Name + Symbol', which combines several boxes."
+                "or choose 'Name + Symbol' to copy several boxes (each kept separate)."
             )
             self._annotate_for_all_cancelled("reference box does not fit the chosen mode")
             return

@@ -15,18 +15,43 @@ from annotation_core import (
 
 
 class ReferenceAutoAnnotationTests(unittest.TestCase):
-    def test_name_and_symbol_mode_unions_boxes_into_one_target(self):
+    def test_name_and_symbol_mode_keeps_boxes_separate(self):
+        # Spec: name and symbol are separate annotations, never one merged box.
         annotations = [
             {"class": "0", "x1": 10, "y1": 20, "x2": 40, "y2": 50},
             {"class": "0", "x1": 35, "y1": 10, "x2": 70, "y2": 30},
         ]
 
-        prepared = annotations_for_mode(annotations, "Name + Symbol")
+        prepared = annotations_for_mode(annotations, "Name + Symbol", (100, 100))
 
-        self.assertEqual(prepared, [{
-            "class": "0", "x1": 10.0, "y1": 10.0,
-            "x2": 70.0, "y2": 50.0,
-        }])
+        self.assertEqual(prepared, annotations)
+
+    def test_single_modes_require_exactly_one_box(self):
+        one = [{"class": "0", "x1": 10, "y1": 20, "x2": 40, "y2": 50}]
+        two = one + [{"class": "0", "x1": 50, "y1": 50, "x2": 80, "y2": 80}]
+        self.assertEqual(annotations_for_mode(one, "Name Only", (100, 100)), one)
+        self.assertEqual(annotations_for_mode(two, "Symbol Only", (100, 100)), [])
+
+    def test_name_and_symbol_fallback_keeps_relative_layout(self):
+        reference = np.zeros((120, 120, 3), dtype=np.uint8)
+        cv2.circle(reference, (52, 40), 12, (255, 255, 255), -1)
+        cv2.rectangle(reference, (30, 62), (75, 78), (200, 200, 200), -1)
+        target = np.zeros((180, 240, 3), dtype=np.uint8)
+        patch = cv2.resize(reference[20:90, 20:85], (98, 106), interpolation=cv2.INTER_NEAREST)
+        target[40:146, 100:198] = patch
+        symbol = {"class": "0", "x1": 38, "y1": 26, "x2": 66, "y2": 54}
+        name = {"class": "0", "x1": 28, "y1": 60, "x2": 77, "y2": 80}
+        with tempfile.TemporaryDirectory() as directory:
+            reference_path = Path(directory) / "reference.png"
+            target_path = Path(directory) / "target.png"
+            cv2.imwrite(str(reference_path), reference)
+            cv2.imwrite(str(target_path), target)
+            boxes, score, _ = transfer_annotations_by_visual_alignment(
+                reference_path, target_path, [symbol, name])
+        self.assertEqual(len(boxes), 2)
+        self.assertGreaterEqual(score, 0.5)
+        self.assertLess(boxes[0]["y2"], boxes[1]["y2"])        # symbol stays above name
+        self.assertAlmostEqual(boxes[0]["x1"], 100 + (38 - 20) * 1.5, delta=8.0)
 
     def test_tighten_annotation_box_excludes_plain_background(self):
         image = np.full((100, 100, 3), 255, dtype=np.uint8)
