@@ -25,7 +25,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSignal, QRect, QPoint, QThread
 from PyQt5.QtGui import QPainter, QColor, QPixmap, QFont, QPen, QKeySequence, QImageReader
 
 from beviq.core import dataset_ops, safety
-from beviq.core.image_io import read_image
+from beviq.core.image_io import IMAGE_EXTENSIONS, read_image, write_image
 from beviq.core import settings as beviq_settings
 
 
@@ -143,6 +143,22 @@ def calculate_prediction_csv_accuracy(csv_path):
     }
 
 
+
+
+def _default_crop_model():
+    """Configured cropping model, else the model configured in the Streamlit platform."""
+    configured = beviq_settings.crop_model_path()
+    if configured.is_file():
+        return configured
+    try:
+        cfg = json.loads((Path(__file__).resolve().parent / "brand_accuracy_tool" / "config"
+                          / "user_config.json").read_text(encoding="utf-8"))
+        other = Path(cfg.get("model_config", {}).get("model_path", ""))
+        if other.is_file():
+            return other
+    except (OSError, ValueError):
+        pass
+    return configured
 
 
 def _get_yolo():
@@ -1210,6 +1226,105 @@ class SafeDatasetToolsMixin:
             f"\nErrors: {len(result['errors'])}"
         )
 
+    # ------------------------------------------------------------- cropping
+    def _crop_model_path(self):
+        """Return a usable cropping model path, asking the user to pick one if needed."""
+        entry = getattr(self, "crop_model_entry", None)
+        raw = entry.text().strip() if entry is not None else str(beviq_settings.crop_model_path())
+        if raw and os.path.isfile(raw):
+            return raw
+        QMessageBox.information(
+            self, "Select Cropping Model",
+            f"The cropping model was not found:\n{raw or '(none set)'}\n\n"
+            "Select a YOLO .pt model. It crops whatever that model detects "
+            "(for example best.pt crops brand labels).")
+        start = str(Path(raw).parent) if raw and Path(raw).parent.is_dir() else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Select YOLO model for cropping", start,
+                                              "YOLO model (*.pt)")
+        if not path:
+            return None
+        settings = beviq_settings.load_settings()
+        settings["crop_model_path"] = os.path.normpath(path)
+        beviq_settings.save_settings(settings)
+        if entry is not None:
+            entry.setText(os.path.normpath(path))
+        return path
+
+    def run_yolo_cropping(self):
+        root = self._source_root()
+        if root is None:
+            return
+        dest = self.dest_entry.text().strip()
+        if not dest:
+            QMessageBox.critical(self, "Error", "Cropping needs an Output / Destination folder!")
+            return
+        model_path = self._crop_model_path()
+        if not model_path:
+            return
+        try:
+            user_limit = int(self.crop_limit_entry.text().strip() or 0)
+        except ValueError:
+            user_limit = 0
+        output_root = Path(dest)
+        output_key = os.path.normcase(str(output_root.resolve()))
+        brands = [d for d in dataset_ops.brand_dirs(root)
+                  if os.path.normcase(str(d.resolve())) != output_key]
+        if len(brands) != len(dataset_ops.brand_dirs(root)):
+            self.log(f"⚠️ Output folder is inside the input folder; '{output_root.name}' "
+                     "is skipped (it is not a brand).")
+
+        self.log(f"▶ Loading YOLO model: {model_path}")
+        QApplication.processEvents()
+        try:
+            model = _get_yolo()(model_path)
+        except Exception as error:
+            self.log(f"❌ Could not load the model: {error}")
+            QMessageBox.critical(self, "Cropping", f"Could not load the model:\n{error}")
+            return
+        names = model.names if isinstance(model.names, dict) else dict(enumerate(model.names))
+        self.log(f"   Model classes: {len(names)} "
+                 f"({', '.join(str(n) for n in list(names.values())[:5])}{' …' if len(names) > 5 else ''})")
+        total_crops = skipped_existing = unreadable = 0
+        for brand_dir in brands:
+            image_paths = sorted(p for p in brand_dir.iterdir()
+                                 if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+            if not image_paths:
+                continue
+            if user_limit > 0:
+                image_paths = image_paths[:user_limit]
+            dest_brand_dir = output_root / brand_dir.name
+            dest_brand_dir.mkdir(parents=True, exist_ok=True)
+            brand_crops = 0
+            for img_path in image_paths:
+                QApplication.processEvents()
+                img = read_image(img_path)
+                if img is None:
+                    unreadable += 1
+                    continue
+                result = model.predict(source=img, conf=0.35, verbose=False)[0]
+                if result.boxes is None:
+                    continue
+                for i, box in enumerate(result.boxes):
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    x1, y1 = max(0, x1), max(0, y1)
+                    x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
+                    cropped = img[y1:y2, x1:x2]
+                    if cropped.size == 0:
+                        continue
+                    class_name = re.sub(r'[<>:"/\\|?*]+', "_", str(names.get(int(box.cls[0].item()), "obj")))
+                    target = dest_brand_dir / f"{img_path.stem}crop{class_name}_{i}.png"
+                    if target.exists():
+                        skipped_existing += 1   # never overwrite earlier crops
+                        continue
+                    write_image(target, cropped)
+                    brand_crops += 1
+            total_crops += brand_crops
+            self.log(f"📂 {brand_dir.name}: {len(image_paths)} image(s) → {brand_crops} crop(s)")
+        self.log(f"✅ Cropping finished: {total_crops} crop(s) saved to {output_root} "
+                 f"({skipped_existing} already existed, {unreadable} unreadable). "
+                 "Original images were not changed.")
+        QMessageBox.information(self, "Cropping", f"Saved {total_crops} crop(s) to:\n{output_root}")
+
     def restore_from_backup(self):
         start = beviq_settings.workspace_dir() / "manifests"
         path, _ = QFileDialog.getOpenFileName(
@@ -1292,6 +1407,13 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
         btn_class = QPushButton("Browse")
         btn_class.clicked.connect(lambda: self.browse_path(self.class_entry, is_dir=False))
         path_layout.addWidget(btn_class, 2, 2)
+
+        path_layout.addWidget(QLabel("Cropping Model (.pt):"), 3, 0)
+        self.crop_model_entry = QLineEdit(str(_default_crop_model()))
+        path_layout.addWidget(self.crop_model_entry, 3, 1)
+        btn_model = QPushButton("Browse")
+        btn_model.clicked.connect(self._browse_crop_model)
+        path_layout.addWidget(btn_model, 3, 2)
         
         layout.addWidget(path_group)
 
@@ -1371,6 +1493,15 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
         layout.addWidget(self.log_text)
 
 
+    def _browse_crop_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select YOLO model for cropping", "",
+                                              "YOLO model (*.pt)")
+        if path:
+            self.crop_model_entry.setText(os.path.normpath(path))
+            settings = beviq_settings.load_settings()
+            settings["crop_model_path"] = os.path.normpath(path)
+            beviq_settings.save_settings(settings)
+
     def browse_path(self, target_entry, is_dir=True):
         if is_dir:
             path = QFileDialog.getExistingDirectory(self, "Select Directory")
@@ -1385,73 +1516,6 @@ class PipelineControlDialog(SafeDatasetToolsMixin, QDialog):
         QApplication.processEvents()
 
 
-    def run_yolo_cropping(self):
-        src = self.src_entry.text().strip()
-        dest = self.dest_entry.text().strip()
-
-
-        if not os.path.exists(self.detected_model):
-            QMessageBox.critical(self, "Error", f"Model file '{self.detected_model}' not found in the script folder!")
-            return
-        if not src or not dest:
-            QMessageBox.critical(self, "Error", "Source and Destination paths are required!")
-            return
-        try:
-            user_limit = int(self.crop_limit_entry.text().strip())
-        except ValueError:
-            user_limit = 0
-
-
-        self.log(f"▶ Initializing local YOLOv8 engine: {self.detected_model}...")
-        try:
-            model = _get_yolo()(self.detected_model)
-            input_root, output_root = Path(src), Path(dest)
-            brand_dirs = [d for d in input_root.iterdir() if d.is_dir()]
-            image_extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tiff')
-            
-            for brand_dir in brand_dirs:
-                brand_name = brand_dir.name
-                image_paths = [p for p in brand_dir.iterdir() if p.suffix.lower() in image_extensions]
-                if not image_paths:
-                    continue
-                
-                total_found = len(image_paths)
-                if user_limit > 0 and total_found > user_limit:
-                    image_paths = image_paths[:user_limit]
-                    self.log(f"📂 Brand '{brand_name}': Limit set to {user_limit} (Found {total_found}).")
-                else:
-                    self.log(f"📂 Brand '{brand_name}': Limit is 'All' (Found {total_found}).")
-
-
-                dest_brand_dir = output_root / brand_name
-                dest_brand_dir.mkdir(parents=True, exist_ok=True)
-                
-                for img_path in image_paths:
-                    img = cv2.imread(str(img_path))
-                    if img is None:
-                        continue
-                    results = model.predict(source=img, conf=0.35, verbose=False)
-                    result = results[0]
-                    if result.boxes is None or len(result.boxes) == 0:
-                        continue
-                        
-                    for i, box in enumerate(result.boxes):
-                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                        class_id = int(box.cls[0].item())
-                        class_name = model.names[class_id]
-                        x1, y1 = max(0, x1), max(0, y1)
-                        x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
-                        
-                        cropped_img = img[y1:y2, x1:x2]
-                        if cropped_img.size == 0:
-                            continue
-                        crop_filename = f"{img_path.stem}crop{class_name}_{i}.png"
-                        cv2.imwrite(str(dest_brand_dir / crop_filename), cropped_img)
-                        
-            self.log("✅ Custom limit cropping phase ended!")
-            QMessageBox.information(self, "Success", "Batch Cropping operation complete!")
-        except Exception as e:
-            self.log(f"❌ Error during YOLO processing: {str(e)}")
 
 
 
