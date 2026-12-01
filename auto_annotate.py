@@ -108,12 +108,22 @@ def score(a: str, b: str) -> float:
     a, b = normalize(a), normalize(b)
     if not a or not b:
         return 0.0
+    if not long_enough(a, b):
+        # A fragment such as 'E' or 'ra' scores 100 with partial_ratio against
+        # 'heineken' / 'corona'. Without enough characters only strict scoring counts.
+        return max(fuzz.ratio(a, b), fuzz.token_sort_ratio(a, b))
     return max(
         fuzz.ratio(a, b),
         fuzz.partial_ratio(a, b),
         fuzz.token_sort_ratio(a, b),
         fuzz.token_set_ratio(a, b),
     )
+
+
+def long_enough(a: str, b: str) -> bool:
+    """The shorter text must have >= 3 characters and >= half the longer one's."""
+    short, longer = sorted((a.replace(" ", ""), b.replace(" ", "")), key=len)
+    return len(short) >= max(3, (len(longer) + 1) // 2)
 
 
 def strict_score(a: str, b: str) -> float:
@@ -458,7 +468,11 @@ def strategy_token_set(items, keyword, threshold):
     kw = normalize(keyword)
     best = None
     for it in items:
-        s = fuzz.token_set_ratio(kw, normalize(it["text"]))
+        text = normalize(it["text"])
+        if not text or not any(long_enough(word, kw_word)
+                               for word in text.split() for kw_word in kw.split()):
+            continue
+        s = fuzz.token_set_ratio(kw, text)
         if s >= threshold:
             if best is None or s > best["score"]:
                 best = {"box": it["box"], "score": s,
