@@ -2546,6 +2546,37 @@ class AnnotationTool(QMainWindow):
 
         self.grid_widget.update()
         self.image_count_label.setText(f"{len(self.image_paths)} / {len(self.image_paths)}")
+        self._refresh_undo_state()
+
+    def _refresh_undo_state(self):
+        """Enable Undo Auto for the newest run in this folder that can still be undone.
+
+        Works across restarts: the undo manifests live in validation_reports/.
+        """
+        if self.batch_worker is not None or not self.image_dir:
+            return
+        report_directory = Path(__file__).resolve().parent / "validation_reports"
+        folder = Path(self.image_dir).resolve()
+        self.last_auto_manifest = None
+        for manifest_path in sorted(report_directory.glob("*.undo.json"), reverse=True):
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if Path(manifest.get("brand_folder", "")).resolve() != folder:
+                    continue
+                undoable = any(
+                    Path(e["label_path"]).is_file()
+                    and _label_sha256(e["label_path"]) == e["sha256"]
+                    for e in manifest.get("generated", []))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if undoable:
+                self.last_auto_manifest = str(manifest_path)
+                break
+        self.undo_auto_btn.setEnabled(self.last_auto_manifest is not None)
+        self.undo_auto_btn.setToolTip(
+            f"Undo the auto-annotation run {Path(self.last_auto_manifest).stem} "
+            "(labels you edited afterwards are kept)" if self.last_auto_manifest
+            else "No auto-annotation run in this folder can be undone")
 
 
     def load_images(self):
@@ -2961,8 +2992,7 @@ class AnnotationTool(QMainWindow):
                 f"Undid {removed} unchanged generated label(s).\n"
                 f"Preserved {preserved} missing, moved, or edited label(s)."
             )
-            self.last_auto_manifest = None
-            self.undo_auto_btn.setEnabled(False)
+            self._refresh_undo_state()   # an older run may still be undoable
         except (OSError, ValueError, KeyError, TypeError) as error:
             QMessageBox.critical(self, "Undo Auto Annotation Failed", str(error))
 
