@@ -167,6 +167,40 @@ def _sha256_file(path):
 
 
 
+def _label_sha256(path):
+    """Hash a label file ignoring CRLF/LF differences (Windows text mode)."""
+    data = Path(path).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def find_unedited_auto_labels(brand_folder, report_directory):
+    """Label files created by earlier Annotate-for-All runs and never edited since.
+
+    Uses the undo manifests (which store each generated label's hash), so a
+    label the user changed by hand is never reported as replaceable.
+    """
+    folder = Path(brand_folder).resolve()
+    latest = {}
+    for manifest_path in sorted(Path(report_directory).glob("*.undo.json")):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if Path(manifest.get("brand_folder", "")).resolve() != folder:
+            continue
+        for entry in manifest.get("generated", []):
+            latest[_path_key(entry["label_path"])] = entry
+    unedited = set()
+    for key, entry in latest.items():
+        label = Path(entry["label_path"])
+        try:
+            if label.is_file() and _label_sha256(label) == entry["sha256"]:
+                unedited.add(key)
+        except OSError:
+            pass
+    return unedited
+
+
 def _legacy_transfer_annotations_by_visual_alignment(reference_image, target_image, annotations):
     """Experimental ORB/homography transfer for visually similar images."""
     reference = cv2.imread(str(reference_image))
@@ -606,7 +640,8 @@ class AnnotationBatchWorker(QThread):
 
     def __init__(self, brand_folder, reference_path, image_paths, weights_path,
                  confidence_threshold, mode, report_path, parent=None,
-                 reference_annotations=None, use_reference_transfer=False):
+                 reference_annotations=None, use_reference_transfer=False,
+                 replaceable_labels=None):
         super().__init__(parent)
         self.brand_folder = str(brand_folder)
         self.reference_path = str(reference_path)
@@ -619,6 +654,9 @@ class AnnotationBatchWorker(QThread):
             annotation.copy() for annotation in (reference_annotations or [])
         ]
         self.use_reference_transfer = use_reference_transfer
+        # Path keys of earlier auto-generated, unedited labels the user agreed to replace.
+        self.replaceable_labels = set(replaceable_labels or ())
+        self._session = None
 
 
     def run(self):
@@ -673,7 +711,9 @@ class AnnotationBatchWorker(QThread):
                     "confidence": "",
                     "reason_for_skipping": "",
                 }
-                if label_path.exists():
+                replacing = (label_path.exists()
+                             and _path_key(label_path) in self.replaceable_labels)
+                if label_path.exists() and not replacing:
                     counts["skipped_existing"] += 1
                     row["annotation_status"] = "skipped_existing"
                     row["reason_for_skipping"] = "label file already exists"
@@ -743,7 +783,10 @@ class AnnotationBatchWorker(QThread):
                             counts["low_confidence"] += 1
                             previews[_path_key(path)] = selected_annotations
                             row["annotation_status"] = "low_confidence"
-                            if self.use_reference_transfer:
+                            if replacing:
+                                row["reason_for_skipping"] = (
+                                    f"{inference_reason}; weak match, earlier auto label kept")
+                            elif self.use_reference_transfer:
                                 row["reason_for_skipping"] = (
                                     f"{inference_reason}; below experimental "
                                     "auto-save score, preview only"
@@ -760,10 +803,17 @@ class AnnotationBatchWorker(QThread):
                             if not label_text:
                                 raise ValueError("no valid annotation boxes")
                             created_file = False
+                            backup = None
                             try:
-                                with open(label_path, "x", encoding="utf-8") as handle:
-                                    created_file = True
-                                    handle.write(label_text)
+                                if replacing:
+                                    session = self._replace_session()
+                                    session.write_text(label_path, label_text)
+                                    backup = session.backup_path_for(label_path)
+                                else:
+                                    with open(label_path, "x", encoding="utf-8",
+                                              newline="") as handle:
+                                        created_file = True
+                                        handle.write(label_text)
                             except FileExistsError:
                                 counts["skipped_existing"] += 1
                                 row["annotation_status"] = "skipped_existing"
@@ -790,6 +840,7 @@ class AnnotationBatchWorker(QThread):
                                     "sha256": hashlib.sha256(
                                         label_text.encode("utf-8")
                                     ).hexdigest(),
+                                    "backup": backup,
                                 })
                 except Exception as error:
                     counts["failed"] += 1
@@ -837,11 +888,19 @@ class AnnotationBatchWorker(QThread):
             for entry in generated:
                 try:
                     label_path = Path(entry["label_path"])
-                    if label_path.is_file() and _sha256_file(label_path) == entry["sha256"]:
-                        label_path.unlink()
+                    if label_path.is_file() and _label_sha256(label_path) == entry["sha256"]:
+                        if entry.get("backup"):
+                            shutil.copy2(entry["backup"], label_path)
+                        else:
+                            label_path.unlink()
                 except OSError:
                     pass
             self.failed.emit(str(error))
+
+    def _replace_session(self):
+        if self._session is None:
+            self._session = safety.SafetySession("annotate for all replace")
+        return self._session
 
 
 
@@ -2525,11 +2584,29 @@ class AnnotationTool(QMainWindow):
             and p.resolve() != Path(reference.image_path).resolve()
         ]
         unlabeled = [p for p in targets if not p.with_suffix(".txt").exists()]
-        if not unlabeled:
+        report_directory = Path(__file__).resolve().parent / "validation_reports"
+        auto_labels = find_unedited_auto_labels(self.image_dir, report_directory)
+        replaceable = [p for p in targets
+                       if p.with_suffix(".txt").exists()
+                       and _path_key(p.with_suffix(".txt")) in auto_labels]
+        replace_keys = set()
+        if replaceable:
+            answer = QMessageBox.question(
+                self, "Replace Earlier Auto Boxes?",
+                f"{len(replaceable)} image(s) have boxes from an earlier Annotate for All "
+                "run that you have not edited.\n\n"
+                "Replace them using the current reference box?\n"
+                "• Labels you drew or edited by hand are never touched.\n"
+                "• If a new match is weak, the earlier box is kept.\n"
+                "• Replaced boxes are backed up; 'Undo Auto' restores them.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if answer == QMessageBox.Yes:
+                replace_keys = {_path_key(p.with_suffix(".txt")) for p in replaceable}
+        if not unlabeled and not replace_keys:
             QMessageBox.information(
                 self, "Nothing to Annotate",
                 f"All {len(targets)} other image(s) in this folder already have label "
-                "files, and existing labels are never overwritten.\n\n"
+                "files, and labels you made or edited are never overwritten.\n\n"
                 "To re-annotate some images, select them and use 'Delete Labels' "
                 "first (deleted labels are backed up)."
             )
@@ -2559,7 +2636,6 @@ class AnnotationTool(QMainWindow):
             self._annotate_for_all_cancelled("reference box does not fit the chosen mode")
             return
 
-        report_directory = Path(__file__).resolve().parent / "validation_reports"
         try:
             report_directory.mkdir(parents=True, exist_ok=True)
         except OSError as error:
@@ -2576,11 +2652,13 @@ class AnnotationTool(QMainWindow):
 
         reply = QMessageBox.question(
             self, "Start Annotate for All?",
-            f"Copy the {mode} box from {chosen} to {len(unlabeled)} unlabeled image(s) "
-            f"in '{Path(self.image_dir).name}'?\n\n"
+            f"Copy the {mode} box from {chosen} to {len(unlabeled)} unlabeled image(s)"
+            + (f" and replace {len(replace_keys)} earlier auto box(es)" if replace_keys else "")
+            + f" in '{Path(self.image_dir).name}'?\n\n"
             f"• Matches scoring ≥ {EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE:.2f} are saved.\n"
             "• Weaker matches are shown as previews only (not saved).\n"
-            f"• {len(targets) - len(unlabeled)} image(s) with existing labels are skipped.\n"
+            f"• {len(targets) - len(unlabeled) - len(replace_keys)} image(s) with "
+            "other existing labels are skipped.\n"
             "• 'Undo Last Auto Annotation' removes everything this run creates.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
         )
@@ -2595,6 +2673,7 @@ class AnnotationTool(QMainWindow):
             EXPERIMENTAL_ALIGNMENT_AUTO_SAVE_SCORE, mode, report_path, self,
             reference_annotations=reference_annotations,
             use_reference_transfer=True,
+            replaceable_labels=replace_keys,
         )
         self.batch_worker.progress.connect(self._on_annotation_progress)
         self.batch_worker.completed.connect(self._on_annotation_batch_completed)
@@ -2676,10 +2755,15 @@ class AnnotationTool(QMainWindow):
                 if label_path.parent != brand_folder or not label_path.is_file():
                     preserved += 1
                     continue
-                if _sha256_file(label_path) != entry["sha256"]:
+                if _label_sha256(label_path) != entry["sha256"]:
                     preserved += 1
                     continue
-                session.delete(label_path)
+                backup = entry.get("backup")
+                if backup and Path(backup).is_file():
+                    # This run replaced an earlier auto label: put the old one back.
+                    session.write_text(label_path, Path(backup).read_text(encoding="utf-8"))
+                else:
+                    session.delete(label_path)
                 removed += 1
             session.finish()
             self.review_previews.clear()
@@ -2687,7 +2771,7 @@ class AnnotationTool(QMainWindow):
                 self.load_page()
             QMessageBox.information(
                 self, "Undo Auto Annotation",
-                f"Removed {removed} unchanged generated label(s).\n"
+                f"Undid {removed} unchanged generated label(s).\n"
                 f"Preserved {preserved} missing, moved, or edited label(s)."
             )
             self.last_auto_manifest = None
