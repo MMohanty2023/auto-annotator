@@ -106,6 +106,35 @@ class AnnotationStore:
         return {"dataset_id": dataset_id, "images_added": added, "labels_imported": labels,
                 "total_images": len(files)}
 
+    def reimport_labels(self, dataset_id: int) -> dict:
+        """Refresh 'imported' annotations from the YOLO .txt files (e.g. after using the Grid Tool).
+
+        Only imported annotations that are still pending are replaced; reviewed,
+        manual and AI annotations are untouched.
+        """
+        replaced = added = 0
+        for image in self.images(dataset_id):
+            for ann in self.annotations(image["id"], source="imported", status="pending"):
+                self.db.execute("DELETE FROM annotations WHERE id=?", (ann["id"],))
+                replaced += 1
+            label = Path(image["path"]).with_suffix(".txt")
+            if not label.is_file() or image["error"]:
+                self.refresh_image_status(image["id"])
+                continue
+            brand = self.brands.by_name(image["folder"]) if image["folder"] else None
+            reviewed = {(a["shape"], json.dumps(a["coords"])) for a in
+                        self.annotations(image["id"], source="imported")}
+            for parts in (l.split() for l in label.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                ann = _parse_yolo_line(parts)
+                if ann is None or (ann[0], json.dumps(_round(ann[1]))) in reviewed:
+                    continue
+                self.add_annotation(image["id"], "unspecified", ann[0], ann[1],
+                                    brand_id=brand["id"] if brand else None, source="imported",
+                                    method="existing YOLO label", status="pending")
+                added += 1
+            self.refresh_image_status(image["id"])
+        return {"removed_pending": replaced, "imported": added}
+
     def remove_dataset(self, dataset_id: int) -> None:
         """Forget a dataset in the database. Files on disk are never touched."""
         self.db.execute("DELETE FROM datasets WHERE id=?", (dataset_id,))

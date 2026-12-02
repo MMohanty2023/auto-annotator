@@ -4,6 +4,9 @@ numpy>=1.24
 Pillow>=10.0
 ultralytics>=8.0
 rapidfuzz>=3.0
+matplotlib>=3.7
+openpyxl>=3.1
 pytest>=8.0
-# Optional: OCR keyword annotator (auto_annotate.py)
+# OCR (install with --no-deps if it tries to add a second OpenCV):
 easyocr>=1.7
+scikit-image>=0.22

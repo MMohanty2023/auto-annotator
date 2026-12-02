@@ -63,7 +63,7 @@ class Trainer:
             def epoch_end(trainer):
                 metrics = {k: float(v) for k, v in (trainer.metrics or {}).items()
                            if isinstance(v, (int, float))}
-                self.on_epoch(trainer.epoch + 1, trainer.epochs, metrics)
+                self.on_epoch(min(trainer.epoch + 1, trainer.epochs), trainer.epochs, metrics)
 
             self.model.add_callback("on_fit_epoch_end", epoch_end)
             project = Path(self.data_yaml).parent.parent
