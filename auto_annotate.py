@@ -30,6 +30,7 @@ import csv
 import re
 import itertools
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -77,6 +78,10 @@ MIN_PARTIAL_WORD_LEN = 4
 # Max keyword-word candidates to keep per word during multi-word search
 MAX_CANDIDATES_PER_WORD = 8
 
+# Speed limits (CPU): shrink big photos for OCR; cap fallback time per image.
+MAX_OCR_SIDE = 1600
+FALLBACK_TIME_BUDGET = 60  # seconds
+
 
 # ============================================================
 # TEXT NORMALIZATION
@@ -109,9 +114,9 @@ def score(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
     if not long_enough(a, b):
-        # A fragment such as 'E' or 'ra' scores 100 with partial_ratio against
-        # 'heineken' / 'corona'. Without enough characters only strict scoring counts.
-        return max(fuzz.ratio(a, b), fuzz.token_sort_ratio(a, b))
+        # A fragment such as 'E', 'ra' or 'ona' is not the brand name, even though
+        # partial_ratio scores it 100 and plain ratio up to 67 against 'corona'.
+        return 0.0
     return max(
         fuzz.ratio(a, b),
         fuzz.partial_ratio(a, b),
@@ -121,9 +126,9 @@ def score(a: str, b: str) -> float:
 
 
 def long_enough(a: str, b: str) -> bool:
-    """The shorter text must have >= 3 characters and >= half the longer one's."""
+    """The shorter text must have >= 3 characters and >= 60% of the longer one's."""
     short, longer = sorted((a.replace(" ", ""), b.replace(" ", "")), key=len)
-    return len(short) >= max(3, (len(longer) + 1) // 2)
+    return len(short) >= max(3, (len(longer) * 3 + 4) // 5)
 
 
 def strict_score(a: str, b: str) -> float:
@@ -580,18 +585,36 @@ def _class_list(input_root, class_folders):
 
 
 def ocr_image(reader, img, keyword):
-    """Run the primary pass plus preprocessing fallbacks. Returns (matches, variant)."""
-    h, w = img.shape[:2]
-    items = run_ocr(reader, img, OCR_CONFIDENCE, paragraph=False)
+    """Primary OCR pass plus preprocessing fallbacks. Returns (matches, variant).
+
+    Large photos are shrunk to MAX_OCR_SIDE for OCR (boxes are scaled back), and
+    the fallback passes stop after FALLBACK_TIME_BUDGET seconds, so one hard
+    image cannot take many minutes on a CPU.
+    """
+    full_h, full_w = img.shape[:2]
+    shrink = min(1.0, MAX_OCR_SIDE / float(max(full_h, full_w)))
+    work = (cv2.resize(img, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+            if shrink < 1.0 else img)
+    h, w = work.shape[:2]
+
+    def to_full(matches):
+        if shrink < 1.0:
+            scale_boxes(matches, 1.0 / shrink, 1.0 / shrink)
+        return matches
+
+    items = run_ocr(reader, work, OCR_CONFIDENCE, paragraph=False)
     seen_texts = {it["text"] for it in items}
-    for it in run_ocr(reader, img, OCR_CONFIDENCE, paragraph=True):
+    for it in run_ocr(reader, work, OCR_CONFIDENCE, paragraph=True):
         if it["text"] not in seen_texts:
             items.append(it)
             seen_texts.add(it["text"])
     matches = find_keyword(items, keyword, w, h)
     if matches:
-        return matches, "original"
-    for variant_label, variant_img in preprocess_variants(img):
+        return to_full(matches), "original"
+    deadline = time.monotonic() + FALLBACK_TIME_BUDGET
+    for variant_label, variant_img in preprocess_variants(work):
+        if time.monotonic() > deadline:
+            return [], "time limit"
         vh, vw = variant_img.shape[:2]
         v_items = run_ocr(reader, variant_img, OCR_CONFIDENCE_FALLBACK, paragraph=False)
         seen_v = {it["text"] for it in v_items}
@@ -605,7 +628,7 @@ def ocr_image(reader, img, keyword):
                                  threshold=MATCH_THRESHOLD - 5,
                                  partial_threshold=MATCH_THRESHOLD_PARTIAL - 5)
         if v_matches:
-            return v_matches, variant_label
+            return to_full(v_matches), variant_label
     return [], "original"
 
 
