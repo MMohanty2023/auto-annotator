@@ -2491,8 +2491,10 @@ class AnnotationTool(QMainWindow):
         annotation_layout.addLayout(self.nav_toolbar)
 
         self.tabs.addTab(annotation_page, "🖊 Annotation Workspace")
-        self.accuracy_view = ModelAccuracyDialog(self)
-        self.accuracy_view.setWindowFlags(Qt.Widget)
+        from beviq.ui.quick_tools import AccuracyWidget, DetectionWidget
+        self.detection_view = DetectionWidget(self)
+        self.tabs.addTab(self.detection_view, "🔍 Image Detection")
+        self.accuracy_view = AccuracyWidget(self)
         self.tabs.addTab(self.accuracy_view, "📊 Model Accuracy")
         
         self.status_bar = QStatusBar()
