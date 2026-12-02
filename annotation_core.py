@@ -2494,11 +2494,14 @@ class AnnotationTool(QMainWindow):
         from beviq.ui.quick_tools import AccuracyWidget, DetectionWidget
         from beviq.ui.image_accuracy_tab import ImageAccuracyWidget
         self.detection_view = DetectionWidget(self)
-        self.tabs.addTab(self.detection_view, "🔍 Image Detection")
+        self.tabs.addTab(self.detection_view, "🔍 Test an Image")
         self.image_accuracy_view = ImageAccuracyWidget(self)
-        self.tabs.addTab(self.image_accuracy_view, "🎯 Image Accuracy")
+        self.tabs.addTab(self.image_accuracy_view, "🎯 Check Accuracy")
         self.accuracy_view = AccuracyWidget(self)
-        self.tabs.addTab(self.accuracy_view, "📊 Prediction CSV Accuracy")
+        self.tabs.addTab(self.accuracy_view, "📄 Check Old CSV")
+        self.tabs.setTabToolTip(1, "Drop a photo and see what the model detects")
+        self.tabs.setTabToolTip(2, "Measure how often the model is right on a folder of images")
+        self.tabs.setTabToolTip(3, "Calculate accuracy from an existing results CSV")
         
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
