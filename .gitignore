@@ -13,3 +13,7 @@ workspace/
 brand_accuracy_tool/outputs/
 brand_accuracy_tool/logs/
 brand_accuracy_tool/database/*.db
+
+# local machine data (personal paths, run reports)
+beviq_settings.json
+validation_reports/
