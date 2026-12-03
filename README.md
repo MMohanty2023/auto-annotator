@@ -1,13 +1,13 @@
-# BevIQ Brand Annotator
-**Beverage Intelligence, Simplified.** Automatic and manual annotation of beverage brand images:
+# Auto Annotator
+Automatic and manual annotation of beverage brand images:
 brand name, brand symbol/logo, packaging type and volume, as bounding boxes or polygons.
 
 ## Start
 
 ```powershell
 cd "C:\Users\ANUVAB MOHANTY\Downloads\annotation"
-.venv\Scripts\python.exe main.py            # BevIQ (full application)
-.venv\Scripts\python.exe annotation_core.py # Grid Tool on its own (also a page inside BevIQ)
+.venv\Scripts\python.exe main.py            # Auto Annotator (full application)
+.venv\Scripts\python.exe annotation_core.py # Grid Tool on its own (also a page inside the full app)
 ```
 
 New computer: `py -m venv .venv` then `.venv\Scripts\python.exe -m pip install -r requirements.txt`.
@@ -55,7 +55,7 @@ No predictions are invented: a model is only used when its weights exist. Unknow
 **Unknown brand** for review; they are never forced onto an existing brand.
 
 ## Data safety
-- Original images and label files are never changed by BevIQ; exports go to separate folders.
+- Original images and label files are never changed by the tool; exports go to separate folders.
 - AI results are *pending*. Manual, edited and approved annotations are **locked**: later AI runs
   never overwrite them. Editing an AI prediction keeps the original as *rejected* (for honest
   evaluation) and stores the correction as manual ground truth.
@@ -72,7 +72,7 @@ mask IoU, Dice (segmentation). Training validation reports precision, recall, mA
 
 | Path | Purpose |
 |---|---|
-| `main.py` | BevIQ application |
+| `main.py` | Full application |
 | `beviq/data/` | SQLite: brands, datasets, images, annotations, history, runs; validation |
 | `beviq/ai/` | model registry, OCR + brand matching + volume, packaging, logos, SAM, pipeline + bulk engine |
 | `beviq/export.py`, `evaluation.py`, `training.py` | exports, metrics, training/validation |
