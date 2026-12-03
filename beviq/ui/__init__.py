@@ -1,1 +1,1 @@
-"""PyQt5 user interface for BevIQ Brand Annotator."""
+"""PyQt5 user interface for Auto Annotator."""

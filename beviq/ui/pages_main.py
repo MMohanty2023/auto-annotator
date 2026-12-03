@@ -399,7 +399,7 @@ class DatasetPage(QWidget):
     def _remove(self):
         d = self.store.dataset(self.dataset.currentData()) if self.dataset.currentData() else None
         if d and QMessageBox.question(self, "Remove dataset",
-                                      f"Remove '{d['name']}' and its annotations from BevIQ's database?\n\n"
+                                      f"Remove '{d['name']}' and its annotations from the app's database?\n\n"
                                       "Files on disk are NOT touched.", QMessageBox.Yes | QMessageBox.No,
                                       QMessageBox.No) == QMessageBox.Yes:
             self.store.remove_dataset(d["id"])

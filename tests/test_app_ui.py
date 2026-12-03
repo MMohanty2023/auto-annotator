@@ -1,4 +1,4 @@
-"""Smoke test of the BevIQ window: pages open, import, editor save, review, export (no AI)."""
+"""Smoke test of the main window: pages open, import, editor save, review, export (no AI)."""
 
 import os
 

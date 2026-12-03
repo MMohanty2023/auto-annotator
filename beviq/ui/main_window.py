@@ -1,4 +1,4 @@
-"""BevIQ main window: sidebar navigation over all pages."""
+"""Main window: sidebar navigation over all pages."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ class MainWindow(QMainWindow):
     def __init__(self, store):
         super().__init__()
         self.store = store
-        self.setWindowTitle("BevIQ Brand Annotator — Beverage Intelligence, Simplified.")
+        self.setWindowTitle("Auto Annotator")
         self.resize(1600, 960)
         central = QWidget()
         lay = QHBoxLayout(central)
@@ -26,7 +26,7 @@ class MainWindow(QMainWindow):
         sidebar.setStyleSheet("background:#0f172a;")
         side_lay = QVBoxLayout(sidebar)
         side_lay.setContentsMargins(0, 12, 0, 0)
-        brand = QLabel("  BevIQ")
+        brand = QLabel("  Auto Annotator")
         brand.setStyleSheet("color:white; font-size:17pt; font-weight:700; padding:4px 10px;")
         tagline = QLabel("   Beverage Intelligence, Simplified.")
         tagline.setStyleSheet("color:#94a3b8; font-size:8.5pt; padding:0 10px 10px;")

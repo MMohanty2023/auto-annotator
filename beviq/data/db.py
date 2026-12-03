@@ -1,4 +1,4 @@
-"""SQLite database for BevIQ.
+"""SQLite database for Auto Annotator.
 
 Brand IDs are INTEGER PRIMARY KEY AUTOINCREMENT, so an ID is never reused,
 even after a brand is deleted. Annotations are the source of truth; YOLO,

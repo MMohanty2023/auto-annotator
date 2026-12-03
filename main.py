@@ -1,4 +1,4 @@
-"""BevIQ Brand Annotator — Beverage Intelligence, Simplified.
+"""Auto Annotator.
 
 Run:  .venv\\Scripts\\python.exe main.py
 """
@@ -18,7 +18,7 @@ from beviq.ui.main_window import MainWindow  # noqa: E402
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("BevIQ Brand Annotator")
+    app.setApplicationName("Auto Annotator")
     app.setStyleSheet(STYLE)
     store = AnnotationStore(Database())
     window = MainWindow(store)
